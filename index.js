@@ -4409,9 +4409,8 @@ function minutesUntilNextDayStart(context) {
 
 function renderGameTimeBadgeHtml(clock) {
     if (!clock) {
-        /* No clock yet: keep the badge visible so the player can START
-           the game clock from the UI (it used to vanish entirely, which
-           left no way to begin a clock without the model sending TIME). */
+        /* No clock yet: keep the badge visible with a clear label so new
+           users know what it is and can start the clock from the UI. */
         return `
             <button
                 class="cs-chip cs-game-time-badge cs-game-time-empty"
@@ -4419,7 +4418,7 @@ function renderGameTimeBadgeHtml(clock) {
                 type="button"
                 title="${escapeHtml(csT("Game clock not started yet — click to set it (minutes since the story started, or 0)."))}"
             >
-                🕐 —
+                ${csIcon("clock")} <span class="cs-clock-empty-label">${escapeHtml(csT("Clock: not set"))}</span>
             </button>
         `;
     }
@@ -4450,7 +4449,10 @@ function refreshGameTimeBadgeIfOpen() {
     const clock = getGameTime();
 
     if (!clock) {
-        badge.remove();
+        badge.innerHTML = `${csIcon("clock")} <span class="cs-clock-empty-label">${escapeHtml(csT("Clock: not set"))}</span>`;
+        badge.classList.add("cs-game-time-empty");
+        badge.classList.remove("cs-game-time-stale");
+        badge.title = csT("Game clock not started yet — click to set it (minutes since the story started, or 0).");
         return;
     }
 
@@ -9212,7 +9214,7 @@ function commitTurnHealth(context, message, { isContinue = false, isSameTurn = f
     const after = computeModelHealth(context);
     if (after.status === "bad" && before !== "bad") {
         csToast.warning(
-            csT("The model is not following the state protocol: {n} of the last {m} turns had problems. Click the dot on the Character Sheet button for details.", { n: after.problemTurns, m: after.turns }),
+            csT("The model is not following the state protocol: {n} of the last {m} turns had problems. Click the dot on the Sheet button for details.", { n: after.problemTurns, m: after.turns }),
             "Character State"
         );
     }
@@ -9293,15 +9295,50 @@ function computeModelHealth(context = SillyTavern.getContext()) {
             ? "bad"
             : problemTurns >= HEALTH_WARN_TURNS ? "warn" : "ok";
 
-    return { status, turns: turns.length, problemTurns, streak, counts, quietTurns, baselineAt: baseline ? baseline.at : null, ignoredProblemTurns };
+    return { status, turns: turns.length, problemTurns, streak, counts, quietTurns, baselineAt: baseline ? baseline.at : null, ignoredProblemTurns, apiConnected: isApiConnected(context) };
 }
 
 const HEALTH_STATUS_LABELS = {
     ok: "Model health: OK — the model follows the state protocol",
     warn: "Model health: some protocol problems in recent turns",
     bad: "Model health: the model keeps breaking the state protocol",
-    reset: "Model health: counting again — no turn since the reset point yet"
+    reset: "Model health: counting again — no turn since the reset point yet",
+    offline: "Model health: offline — not connected to an API",
+    none: "Model health: idle — no turns recorded yet"
 };
+
+function isApiConnected(context = SillyTavern.getContext()) {
+    try {
+        const status = String(context?.onlineStatus ?? "").trim();
+        return Boolean(status && status !== "no_connection");
+    } catch {
+        return false;
+    }
+}
+
+function hasActiveChat(context = SillyTavern.getContext()) {
+    if (!context) return false;
+    if (context.groupId) return true;
+    const index = typeof context.characterId === "number"
+        ? context.characterId
+        : (context.characterId !== undefined && context.characterId !== null && context.characterId !== "" && Number.isInteger(Number(context.characterId))
+            ? Number(context.characterId)
+            : -1);
+    if (index >= 0 && Array.isArray(context.characters) && context.characters[index] != null) {
+        return true;
+    }
+    if (context.chatId && String(context.chatId).trim()) return true;
+    return false;
+}
+
+function openApiConnectionsDrawer() {
+    const toggle = document.querySelector("#api_button .drawer-toggle, #api_button .drawer-icon, #api_button");
+    if (toggle && typeof toggle.click === "function") {
+        toggle.click();
+        return true;
+    }
+    return false;
+}
 
 /* ---- v3.6.0: Reconcile result ------------------------------------- */
 
@@ -9467,6 +9504,7 @@ const HEALTH_PROBLEM_INFO = {
 
 function readCurrentModelName(context) {
     try {
+        if (!isApiConnected(context)) return "";
         const name = context?.mainApi === "openai" && typeof context.getChatCompletionModel === "function"
             ? context.getChatCompletionModel()
             : context?.onlineStatus;
@@ -9477,16 +9515,27 @@ function readCurrentModelName(context) {
     }
 }
 
+function getEffectiveHealthStatus(context = SillyTavern.getContext()) {
+    const apiConnected = isApiConnected(context);
+    const activeChat = hasActiveChat(context);
+    if (!apiConnected) return { status: "offline", apiConnected: false, activeChat, health: null };
+    if (!activeChat || !context?.chatMetadata) return { status: "none", apiConnected: true, activeChat: false, health: null };
+    const health = computeModelHealth(context);
+    return { status: health.status, apiConnected: true, activeChat: true, health };
+}
+
 function refreshModelHealthIndicator() {
     if (typeof document?.getElementById !== "function") return;
 
     const button = document.getElementById("character-state-button");
     let dot = document.getElementById("cs-health-dot");
     const context = SillyTavern.getContext();
-    const health = isModelHealthEnabled() && context?.chatMetadata ? computeModelHealth(context) : null;
+    const enabled = isModelHealthEnabled();
+    const effective = enabled ? getEffectiveHealthStatus(context) : null;
 
-    if (!button || !health || health.status === "none") {
+    if (!button || !effective || effective.status === "none") {
         dot?.remove();
+        refreshExtensionsDrawerStatus();
         return;
     }
 
@@ -9504,12 +9553,13 @@ function refreshModelHealthIndicator() {
         dot.addEventListener("keydown", event => {
             if (event.key === "Enter" || event.key === " ") open(event);
         });
-        button.appendChild(dot);
+        button.prepend(dot);
     }
 
-    dot.className = `cs-health-dot cs-health-${health.status}`;
-    dot.dataset.csHealth = health.status;
-    dot.title = csT(HEALTH_STATUS_LABELS[health.status]);
+    dot.className = `cs-health-dot cs-health-${effective.status}`;
+    dot.dataset.csHealth = effective.status;
+    dot.title = csT(HEALTH_STATUS_LABELS[effective.status] || HEALTH_STATUS_LABELS.none);
+    refreshExtensionsDrawerStatus();
 }
 
 function buildReconcileRequestText() {
@@ -9554,14 +9604,29 @@ function openModelHealthPanel() {
     document.getElementById("cs-health-overlay")?.remove();
 
     const context = SillyTavern.getContext();
-    const health = computeModelHealth(context);
+    const apiConnected = isApiConnected(context);
+    const activeChat = hasActiveChat(context);
+    const health = activeChat ? computeModelHealth(context) : { status: "none", turns: 0, problemTurns: 0, streak: 0, counts: {}, quietTurns: 0, baselineAt: null, ignoredProblemTurns: 0, apiConnected };
     const model = readCurrentModelName(context);
     const ranked = Object.entries(health.counts).sort((a, b) => b[1] - a[1]);
     const top = ranked.length ? (HEALTH_PROBLEM_INFO[ranked[0][0]] || HEALTH_PROBLEM_INFO.other) : null;
-    const statusLabel = health.status === "none"
-        ? csT("No turns recorded yet in this chat.")
-        : csT(HEALTH_STATUS_LABELS[health.status]);
-    const baseline = readHealthBaseline(context);
+    const displayStatus = !apiConnected ? "offline" : (!activeChat ? "none" : health.status);
+    const statusLabel = !apiConnected
+        ? csT(HEALTH_STATUS_LABELS.offline)
+        : !activeChat
+            ? csT("No chat is open.")
+            : health.status === "none"
+                ? csT("No turns recorded yet in this chat.")
+                : csT(HEALTH_STATUS_LABELS[health.status]);
+    const apiOfflineBannerHtml = !apiConnected ? `
+                <div class="cs-api-offline-banner" role="alert">
+                    <div class="cs-api-offline-text">
+                        <div class="cs-api-offline-title">${csIcon("triangle-exclamation")} ${csH("Not connected to an API")}</div>
+                        <div class="cs-api-offline-desc">${csH("Connect an API in SillyTavern before Character State can receive AI updates.")}</div>
+                    </div>
+                    <button class="cs-chip cs-chip-accent" id="cs-health-api-btn" type="button">${csIcon("plug")} ${csH("Open API Connections")}</button>
+                </div>` : "";
+    const baseline = activeChat ? readHealthBaseline(context) : null;
     const baselineHtml = baseline ? `
                 <div class="cs-health-baseline">
                     <span>${csH("Counting from the reset point set at {time} · {n} older problem turn(s) not counted", { time: new Date(baseline.at).toLocaleString(), n: health.ignoredProblemTurns })}</span>
@@ -9581,10 +9646,11 @@ function openModelHealthPanel() {
         <div class="cs-log-window" style="width:min(520px,94vw);">
             <div class="cs-log-header">
                 <div class="cs-log-title">${csIcon("heart-pulse")} ${escapeHtml(csT("Model health"))}</div>
-                <div class="cs-log-subtitle">${csH("Protocol problems in the last {m} turns of this chat", { m: health.turns })}</div>
+                <div class="cs-log-subtitle">${activeChat ? csH("Protocol problems in the last {m} turns of this chat", { m: health.turns }) : csH("No chat is open.")}</div>
             </div>
             <div class="cs-log-body" style="padding:12px 16px;">
-                <div class="cs-health-status"><span class="cs-health-dot cs-health-${health.status}"></span> ${escapeHtml(statusLabel)}</div>
+                ${apiOfflineBannerHtml}
+                <div class="cs-health-status"><span class="cs-health-dot cs-health-${displayStatus}"></span> ${escapeHtml(statusLabel)}</div>
                 ${model ? `<div class="cs-settings-hint">${csH("Model: {model}", { model })}</div>` : ""}
                 ${health.turns ? `<div class="cs-settings-hint">${csH("{n} of {m} turns had problems", { n: health.problemTurns, m: health.turns })}</div>` : ""}
                 ${rows ? `<div class="cs-token-sub">${rows}</div>` : ""}
@@ -9594,8 +9660,8 @@ function openModelHealthPanel() {
                 <div class="cs-settings-hint">${csH("The light shows whether the MODEL followed the state protocol in recent turns — not whether the sheet itself is right.")}</div>
             </div>
             <div class="cs-log-footer">
-                <button class="cs-chip cs-chip-soft" id="cs-health-baseline-btn" type="button" title="${csH("Old problems are kept but no longer counted; the light starts from the next turn")}">${csIcon("rotate-right")} ${csH("Count again from here")}</button>
-                <button class="cs-chip cs-chip-accent" id="cs-health-reconcile-btn" type="button" title="${csH("Puts a request into the chat input — you review it and send it yourself")}">${csIcon("scale-balanced")} ${csH("Reconcile sheet")}</button>
+                <button class="cs-chip cs-chip-soft" id="cs-health-baseline-btn" type="button"${activeChat ? "" : " disabled"} title="${csH("Old problems are kept but no longer counted; the light starts from the next turn")}">${csIcon("rotate-right")} ${csH("Count again from here")}</button>
+                <button class="cs-chip cs-chip-accent" id="cs-health-reconcile-btn" type="button"${activeChat && apiConnected ? "" : " disabled"} title="${csH("Puts a request into the chat input — you review it and send it yourself")}">${csIcon("scale-balanced")} ${csH("Reconcile sheet")}</button>
                 <button class="cs-chip cs-chip-soft" id="cs-health-close-btn" type="button">${csH("Close")}</button>
             </div>
         </div>
@@ -9604,11 +9670,17 @@ function openModelHealthPanel() {
     document.body.appendChild(overlay);
 
     overlay.querySelector("#cs-health-close-btn")?.addEventListener("click", () => overlay.remove());
+    overlay.querySelector("#cs-health-api-btn")?.addEventListener("click", () => {
+        overlay.remove();
+        openApiConnectionsDrawer();
+    });
     overlay.querySelector("#cs-health-reconcile-btn")?.addEventListener("click", async () => {
+        if (!hasActiveChat() || !isApiConnected()) return;
         if (await fillReconcileRequest()) overlay.remove();
     });
     /* set / remove the reset point: no confirm, undone with one click */
     overlay.querySelector("#cs-health-baseline-btn")?.addEventListener("click", () => {
+        if (!hasActiveChat()) return;
         setHealthBaseline(SillyTavern.getContext(), Date.now(), "manual");
         openModelHealthPanel();
     });
@@ -14733,17 +14805,21 @@ function createButton() {
     installCsOverlayBehaviors();
     installEventCardClicks();
     createExtensionsMenuEntry();
+    ensureExtensionsSettingsDrawer();
 
-    if (document.getElementById("character-state-button")) return;
+    if (document.getElementById("character-state-button")) {
+        refreshModelHealthIndicator();
+        return;
+    }
 
-    /* v3: keyboard-reachable (role/tabindex + Enter/Space), icon + label. */
+    /* v3: keyboard-reachable (role/tabindex + Enter/Space), icon + concise label. */
     const button = document.createElement("div");
     button.id = "character-state-button";
     button.className = "menu_button interactable";
     button.setAttribute?.("role", "button");
     button.setAttribute?.("tabindex", "0");
-    button.title = csT("Character Sheet");
-    button.innerHTML = `<i class="fa-solid fa-id-card" aria-hidden="true"></i><span class="cs-main-button-label">${escapeHtml(csT("Character Sheet"))}</span>`;
+    button.title = csT("Character State — open sheet");
+    button.innerHTML = `<i class="fa-solid fa-id-card" aria-hidden="true"></i><span class="cs-main-button-label">${escapeHtml(csT("Sheet"))}</span>`;
     button.addEventListener("click", () => openCharacterSheet("view"));
     button.addEventListener("keydown", event => {
         if (event.key === "Enter" || event.key === " ") {
@@ -14754,6 +14830,7 @@ function createButton() {
 
     const container = document.querySelector("#send_form");
     if (container) container.prepend(button);
+    refreshModelHealthIndicator();
 }
 
 /* v3: second entry point in ST's wand (Extensions) menu. */
@@ -14768,9 +14845,132 @@ function createExtensionsMenuEntry() {
     entry.id = "cs-extensions-menu-entry";
     entry.className = "list-group-item flex-container flexGap5 interactable";
     entry.setAttribute?.("tabindex", "0");
-    entry.innerHTML = `<div class="fa-solid fa-id-card extensionsMenuExtensionButton"></div><span>${escapeHtml(csT("Character Sheet"))}</span>`;
+    entry.innerHTML = `<div class="fa-solid fa-id-card extensionsMenuExtensionButton"></div><span>${escapeHtml(csT("Character State"))}</span>`;
     entry.addEventListener("click", () => openCharacterSheet("view"));
     menu.appendChild(entry);
+}
+
+/* Slim launcher drawer in SillyTavern's Extensions Manager (#extensions_settings).
+   Full Settings remain inside the Character State modal so there is only one
+   source of truth. */
+function getDrawerHealthSummary(context = SillyTavern.getContext()) {
+    const effective = getEffectiveHealthStatus(context);
+    if (effective.status === "offline") return { status: "offline", text: csT("API offline") };
+    if (effective.status === "bad") return { status: "bad", text: csT("Model issues") };
+    if (effective.status === "warn") return { status: "warn", text: csT("Minor issues") };
+    if (effective.status === "ok") return { status: "ok", text: csT("Healthy") };
+    if (effective.status === "reset") return { status: "reset", text: csT("Counting again") };
+    return { status: "none", text: effective.activeChat ? csT("Idle") : csT("No chat open") };
+}
+
+function refreshExtensionsDrawerStatus() {
+    if (typeof document?.getElementById !== "function") return;
+    const root = document.getElementById("cs-extensions-drawer");
+    if (!root) return;
+
+    const advanced = isAdvancedUi();
+    const modeLabel = advanced ? csT("Advanced") : csT("Simple");
+    const modePill = root.querySelector("#cs-ext-mode-pill");
+    if (modePill) {
+        modePill.textContent = modeLabel;
+        modePill.classList.toggle("cs-ext-mode-advanced", advanced);
+        modePill.title = advanced ? csT("Switch to Simple mode") : csT("Switch to Advanced mode");
+    }
+
+    const headerPill = root.querySelector("#cs-ext-header-mode");
+    if (headerPill) {
+        headerPill.textContent = modeLabel;
+    }
+
+    const summary = getDrawerHealthSummary();
+    const healthDot = root.querySelector("#cs-ext-health-dot");
+    const healthText = root.querySelector("#cs-ext-health-text");
+    const healthBtn = root.querySelector("#cs-ext-health-btn");
+    if (healthDot) healthDot.className = `cs-health-dot cs-health-${summary.status}`;
+    if (healthText) healthText.textContent = summary.text;
+    if (healthBtn) healthBtn.title = csT(HEALTH_STATUS_LABELS[summary.status] || HEALTH_STATUS_LABELS.none);
+}
+
+function ensureExtensionsSettingsDrawer(forceRebuild = false) {
+    if (typeof document?.getElementById !== "function") return;
+
+    const host = document.getElementById("extensions_settings2") || document.getElementById("extensions_settings");
+    if (!host) return;
+
+    const existing = document.getElementById("cs-extensions-drawer");
+    let wasOpen = false;
+    let wasQuickStartOpen = false;
+    if (existing) {
+        if (!forceRebuild) {
+            refreshExtensionsDrawerStatus();
+            return;
+        }
+        const content = existing.querySelector(".inline-drawer-content");
+        wasOpen = Boolean(content && content.style.display !== "none" && content.offsetParent !== null);
+        wasQuickStartOpen = Boolean(existing.querySelector(".cs-ext-quickstart")?.open);
+        existing.remove();
+    }
+
+    const advanced = isAdvancedUi();
+    const modeLabel = advanced ? csT("Advanced") : csT("Simple");
+    const summary = getDrawerHealthSummary();
+
+    const wrapper = document.createElement("div");
+    wrapper.id = "cs-extensions-drawer";
+    wrapper.className = "cs-ext-drawer";
+    wrapper.innerHTML = `
+        <div class="inline-drawer">
+            <div class="inline-drawer-toggle inline-drawer-header">
+                <b><i class="fa-solid fa-id-card fa-fw" aria-hidden="true"></i> ${escapeHtml(csT("Character State"))}</b>
+                <div class="inline-drawer-icon fa-solid ${wasOpen ? "fa-circle-chevron-up up" : "fa-circle-chevron-down down"}"></div>
+            </div>
+            <div class="inline-drawer-content"${wasOpen ? ' style="display:block;"' : ""}>
+                <div class="cs-ext-drawer-body">
+                    <div class="cs-ext-desc">${csH("Track stats, skills, inventory, effects, and game time — updated automatically by the AI.")}</div>
+                    <div class="cs-ext-status-row">
+                        <button type="button" class="cs-ext-status-pill${advanced ? " cs-ext-mode-advanced" : ""}" id="cs-ext-mode-pill" title="${escapeHtml(advanced ? csT("Switch to Simple mode") : csT("Switch to Advanced mode"))}">${escapeHtml(modeLabel)}</button>
+                        <button type="button" class="cs-ext-status-pill cs-ext-health-pill" id="cs-ext-health-btn" title="${escapeHtml(csT(HEALTH_STATUS_LABELS[summary.status] || HEALTH_STATUS_LABELS.none))}">
+                            <span class="cs-health-dot cs-health-${summary.status}" id="cs-ext-health-dot"></span>
+                            <span id="cs-ext-health-text">${escapeHtml(summary.text)}</span>
+                        </button>
+                    </div>
+                    <div class="cs-ext-actions">
+                        <button type="button" class="menu_button cs-ext-btn-primary" id="cs-ext-open-sheet-btn">
+                            <i class="fa-solid fa-id-card" aria-hidden="true"></i>
+                            <span>${csH("Open Sheet")}</span>
+                        </button>
+                        <button type="button" class="menu_button" id="cs-ext-settings-btn">
+                            <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                            <span>${csH("Settings")}</span>
+                        </button>
+                    </div>
+                    <details class="cs-ext-quickstart"${wasQuickStartOpen ? " open" : ""}>
+                        <summary>${csH("Quick Start (3 steps)")}</summary>
+                        <ol class="cs-ext-quickstart-list">
+                            <li>${csH("Open a character or group chat, then click Sheet above the chat input (or Open Sheet here).")}</li>
+                            <li>${csH("Use Story Setup or Presets (or let the AI design a sheet) to give characters stats.")}</li>
+                            <li>${csH("Chat normally — the AI updates stats automatically and shows compact change cards.")}</li>
+                        </ol>
+                    </details>
+                </div>
+            </div>
+        </div>
+    `;
+
+    host.appendChild(wrapper);
+
+    wrapper.querySelector("#cs-ext-open-sheet-btn")?.addEventListener("click", () => {
+        void openCharacterSheet("view");
+    });
+    wrapper.querySelector("#cs-ext-settings-btn")?.addEventListener("click", () => {
+        openSettingsOverlay();
+    });
+    wrapper.querySelector("#cs-ext-health-btn")?.addEventListener("click", () => {
+        openModelHealthPanel();
+    });
+    wrapper.querySelector("#cs-ext-mode-pill")?.addEventListener("click", () => {
+        setUiMode(isAdvancedUi() ? "simple" : "advanced");
+    });
 }
 
 /* v3: /cs-sheet [name] opens the sheet (optionally on a character). */
@@ -17784,6 +17984,77 @@ async function openAuditLogOverlay(character) {
 
 let sheetOpenSequence = 0;
 
+function renderNoChatSheetOverlay(openSequence, context = SillyTavern.getContext()) {
+    document.getElementById("cs-stat-modal-overlay")?.remove();
+    const previousOverlay = document.getElementById("character-state-overlay");
+    const apiConnected = isApiConnected(context);
+
+    const overlay = document.createElement("div");
+    overlay.id = "character-state-overlay";
+    overlay.dataset.mode = "empty";
+    overlay.innerHTML = `
+        <div class="cs-window cs-window-empty" role="dialog" aria-modal="true" aria-label="${escapeHtml(csT("Character State"))}">
+            <div class="cs-header">
+                <div class="cs-title-area">
+                    <div class="cs-character-icon">${csIcon("id-card")}</div>
+                    <div class="cs-title-content">
+                        <div class="cs-character-name">${escapeHtml(csT("Character State"))}</div>
+                        <div class="cs-subtitle">${escapeHtml(csT("No chat open"))}</div>
+                    </div>
+                </div>
+                <div class="cs-header-actions">
+                    <button class="cs-chip cs-chip-primary" type="button" disabled title="${escapeHtml(csT("Open a chat to view or edit Character State"))}">${csIcon("pen")}<span class="cs-chip-label">${escapeHtml(csT("Edit"))}</span></button>
+                    <button class="cs-chip" id="cs-nochat-health-btn" type="button" title="${escapeHtml(csT("Model health"))}">${csIcon("heart-pulse")}<span class="cs-chip-label">${escapeHtml(csT("Model health"))}</span></button>
+                    <button class="cs-chip" id="cs-nochat-settings-btn" type="button" title="${escapeHtml(csT("Settings"))}">${csIcon("gear")}<span class="cs-chip-label">${escapeHtml(csT("Settings"))}</span></button>
+                    <button class="cs-chip cs-chip-icon cs-chip-close" id="cs-x-btn" type="button" title="${escapeHtml(csT("Close"))}" aria-label="${escapeHtml(csT("Close"))}">${csIcon("xmark")}</button>
+                </div>
+            </div>
+            <div class="cs-content cs-no-chat-content">
+                <div class="cs-no-chat-empty">
+                    <div class="cs-no-chat-icon">${csIcon("comments")}</div>
+                    <div class="cs-no-chat-title">${csH("Open a chat to view or edit Character State")}</div>
+                    <div class="cs-no-chat-desc">${csH("Start or open a character or group chat in SillyTavern to track stats, skills, inventory, effects, and game time.")}</div>
+                    ${!apiConnected ? `
+                    <div class="cs-api-offline-banner" role="alert">
+                        <div class="cs-api-offline-text">
+                            <div class="cs-api-offline-title">${csIcon("triangle-exclamation")} ${csH("Not connected to an API")}</div>
+                            <div class="cs-api-offline-desc">${csH("Connect an API in SillyTavern before Character State can receive AI updates.")}</div>
+                        </div>
+                        <button class="cs-chip cs-chip-accent" id="cs-nochat-api-btn" type="button">${csIcon("plug")} ${csH("Open API Connections")}</button>
+                    </div>` : ""}
+                    <div class="cs-no-chat-actions">
+                        <button class="cs-chip cs-chip-soft" id="cs-nochat-settings-body-btn" type="button">${csIcon("gear")} ${csH("Settings")}</button>
+                    </div>
+                </div>
+            </div>
+            <div class="cs-footer">
+                <span class="cs-footer-note">${csIcon("circle-info")} ${escapeHtml(csT("No chat open"))}</span>
+                <span class="cs-footer-hint"><kbd>Esc</kbd> ${escapeHtml(csT("Esc to close").replace(/^Esc\s*/, ""))}</span>
+                <button class="cs-close-button" id="cs-close-btn" type="button">${escapeHtml(csT("Close"))}</button>
+            </div>
+        </div>
+    `;
+
+    if (openSequence !== sheetOpenSequence) return;
+    const currentOverlay = document.getElementById("character-state-overlay");
+    if (currentOverlay && currentOverlay !== overlay) currentOverlay.remove();
+    if (previousOverlay && previousOverlay !== overlay) previousOverlay.remove();
+    document.body.appendChild(overlay);
+
+    overlay.querySelector("#cs-x-btn")?.addEventListener("click", () => overlay.remove());
+    overlay.querySelector("#cs-close-btn")?.addEventListener("click", () => overlay.remove());
+    overlay.querySelector("#cs-nochat-health-btn")?.addEventListener("click", () => openModelHealthPanel());
+    overlay.querySelector("#cs-nochat-settings-btn")?.addEventListener("click", () => openSettingsOverlay());
+    overlay.querySelector("#cs-nochat-settings-body-btn")?.addEventListener("click", () => openSettingsOverlay());
+    overlay.querySelector("#cs-nochat-api-btn")?.addEventListener("click", () => {
+        overlay.remove();
+        openApiConnectionsDrawer();
+    });
+    overlay.addEventListener("click", event => {
+        if (event.target === overlay) overlay.remove();
+    });
+}
+
 async function openCharacterSheet(mode = "view", targetCharacter = null) {
     const context = SillyTavern.getContext();
 
@@ -17792,6 +18063,13 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
     const openSequence = ++sheetOpenSequence;
     const restoreForThisOpen = sheetUiMemory.pendingRestore;
     sheetUiMemory.pendingRestore = null;
+
+    /* C2: Welcome screen (no chat open) — show a clean empty state with
+       edit controls disabled instead of showing stale character runtime state. */
+    if (!targetCharacter && !hasActiveChat(context)) {
+        renderNoChatSheetOverlay(openSequence, context);
+        return;
+    }
 
     /* ---- browse mode: no character/group chat is active ----------------
        The sheet button must still work when nothing is selected: offer the
@@ -17850,7 +18128,7 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
     const initialCharacter = targetCharacter || getSelectedSheetCharacter(availableCharacters);
 
     if (!initialCharacter) {
-        csToast.error("No character available for Character Sheet.");
+        csToast.error("No character available for Character State.");
         return;
     }
 
@@ -17959,10 +18237,10 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
     /* v3: texts name the CURRENT controls (menus), bilingual via csT. */
     if (mode === "view") {
         subtitleText = escapeHtml(isUser
-            ? csT("Character Sheet · {{user}} (no Character Card)")
+            ? csT("Character State · {{user}} (no Character Card)")
             : character?.csSideNpc
-                ? csT("Character Sheet · Side NPC (this chat only)")
-                : csT("Character Sheet · this chat's state"));
+                ? csT("Character State · Side NPC (this chat only)")
+                : csT("Character State · this chat's state"));
     } else if (mode === "edit") {
         subtitleText = escapeHtml(csT("Editing the card defaults (new chats)"));
         modeNoteHtml = `
@@ -18070,7 +18348,7 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
     const sheetIconName = isUser ? "user" : isSideNpcSheet ? "user-tag" : "chess-knight";
 
     overlay.innerHTML = `
-        <div class="cs-window" role="dialog" aria-modal="true" aria-label="${escapeHtml(csT("Character Sheet"))} — ${escapeHtml(characterName)}">
+        <div class="cs-window" role="dialog" aria-modal="true" aria-label="${escapeHtml(csT("Character State"))} — ${escapeHtml(characterName)}">
             <div class="cs-header">
                 <div class="cs-title-area">
                     <div class="cs-character-icon">${csIcon(sheetIconName)}</div>
@@ -18088,6 +18366,8 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
 
                 <div class="cs-header-actions">
                     ${renderGameTimeBadgeHtml(getGameTime(context))}
+                    ${!isEditing ? `
+                    <button class="cs-chip cs-chip-soft cs-ui-mode-header-btn" id="cs-ui-mode-header-btn" type="button" title="${isAdvancedUi() ? csH("Switch to Simple mode") : csH("Switch to Advanced mode")}">${csIcon("sliders")} ${isAdvancedUi() ? csH("Advanced") : csH("Simple")}</button>` : ""}
                     ${headerActionsHtml}
                     ${!isEditing ? `
                     <button class="cs-chip cs-chip-icon cs-chip-close" id="cs-x-btn" type="button" title="${escapeHtml(csT("Close"))}" aria-label="${escapeHtml(csT("Close"))}">${csIcon("xmark")}</button>
@@ -18154,7 +18434,7 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
                 ${mode === "view"
                     ? `<span class="cs-footer-note">${csIcon("circle-check")} ${escapeHtml(isUser || isSideNpcSheet ? csT("This chat") : csT("Chat runtime state"))} · ${escapeHtml(csT("Saved automatically"))}</span>
                        <span class="cs-footer-hint"><kbd>Esc</kbd> ${escapeHtml(csT("Esc to close").replace(/^Esc\s*/, ""))}</span>
-                       ${isAdvancedUi() ? "" : `<button class="cs-link-btn cs-ui-mode-footer" id="cs-ui-mode-footer-btn" type="button">${csIcon("sliders")} ${csH("Simple mode · show Advanced")}</button>`}<button class="cs-close-button" id="cs-close-btn" type="button">${escapeHtml(csT("Close"))}</button>`
+                       <button class="cs-close-button" id="cs-close-btn" type="button">${escapeHtml(csT("Close"))}</button>`
                     : `<div class="cs-edit-footer">
                         <button class="cs-cancel-button" id="cs-cancel-btn" type="button">${escapeHtml(csT("Cancel"))}</button>
                         <button class="cs-save-button" id="cs-save-btn" type="button">${saveButtonLabel}</button>
@@ -18251,6 +18531,10 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
             openSettingsOverlay();
         });
 
+        document.getElementById("cs-health-menu-btn")?.addEventListener("click", () => {
+            openModelHealthPanel();
+        });
+
         /* v3.5.0: Story Setup + Simple / Advanced switches */
         for (const id of ["cs-story-setup-btn", "cs-story-suggest-open-btn"]) {
             document.getElementById(id)?.addEventListener("click", () => {
@@ -18267,9 +18551,9 @@ async function openCharacterSheet(mode = "view", targetCharacter = null) {
             await declineStorySetup(context);
         });
 
-        for (const id of ["cs-ui-mode-btn", "cs-ui-mode-footer-btn", "cs-ui-advanced-note-btn"]) {
+        for (const id of ["cs-ui-mode-btn", "cs-ui-mode-header-btn", "cs-ui-advanced-note-btn"]) {
             document.getElementById(id)?.addEventListener("click", () => {
-                setUiMode(id === "cs-ui-mode-btn" && isAdvancedUi() ? "simple" : "advanced");
+                setUiMode((id === "cs-ui-mode-btn" || id === "cs-ui-mode-header-btn") && isAdvancedUi() ? "simple" : "advanced");
             });
         }
 
@@ -19094,11 +19378,14 @@ function csIcon(name) {
     return `<i class="fa-solid fa-${name}" aria-hidden="true"></i>`;
 }
 
-function renderMenuItem({ id, icon, label, hint = "", danger = false, active = false, extraClass = "" }) {
+function renderMenuItem({ id, icon, label, subtitle = "", hint = "", danger = false, active = false, extraClass = "" }) {
     return `
-        <button class="cs-menu-item${danger ? " cs-menu-item-danger" : ""}${active ? " cs-menu-item-active" : ""}${extraClass ? ` ${extraClass}` : ""}" id="${id}" type="button" role="menuitem">
+        <button class="cs-menu-item${subtitle ? " cs-menu-item-has-sub" : ""}${danger ? " cs-menu-item-danger" : ""}${active ? " cs-menu-item-active" : ""}${extraClass ? ` ${extraClass}` : ""}" id="${id}" type="button" role="menuitem">
             ${csIcon(icon)}
-            <span class="cs-menu-item-label">${escapeHtml(label)}</span>
+            <span class="cs-menu-item-text">
+                <span class="cs-menu-item-label">${escapeHtml(label)}</span>
+                ${subtitle ? `<span class="cs-menu-item-sub">${escapeHtml(subtitle)}</span>` : ""}
+            </span>
             ${hint ? `<span class="cs-menu-item-hint">${escapeHtml(hint)}</span>` : ""}
         </button>`;
 }
@@ -19136,11 +19423,27 @@ function renderSheetHeaderActions(options) {
     const editItems = [];
 
     if (isUser) {
-        editItems.push(renderMenuItem({ id: "cs-edit-chat-btn", icon: "pen", label: csT("Edit this chat's state"), hint: "{{user}}" }));
+        editItems.push(renderMenuItem({
+            id: "cs-edit-chat-btn",
+            icon: "pen",
+            label: csT("Edit this chat's state"),
+            subtitle: csT("Only this chat"),
+            hint: userDisplayName()
+        }));
     } else {
-        editItems.push(renderMenuItem({ id: "cs-edit-chat-btn", icon: "pen", label: csT("Edit this chat's state") }));
+        editItems.push(renderMenuItem({
+            id: "cs-edit-chat-btn",
+            icon: "pen",
+            label: csT("Edit this chat's state"),
+            subtitle: csT("Only this chat")
+        }));
         if (!isSideNpc) {
-            editItems.push(renderMenuItem({ id: "cs-edit-card-btn", icon: "id-card", label: csT("Edit the card defaults (new chats)") }));
+            editItems.push(renderMenuItem({
+                id: "cs-edit-card-btn",
+                icon: "id-card",
+                label: csT("Edit the card defaults (new chats)"),
+                subtitle: csT("Template for every new chat with this character")
+            }));
         }
     }
 
@@ -19158,22 +19461,24 @@ function renderSheetHeaderActions(options) {
         renderMenuItem({ id: "cs-scenes-btn", icon: "clapperboard", label: csT("Scenes") }),
         canHostUser ? renderMenuItem({ id: "cs-side-npc-btn", icon: "user-plus", label: csT("Add side NPC") }) : "",
         canHostUser && !isUser && !hasUserState
-            ? renderMenuItem({ id: "cs-user-create-btn", icon: "user", label: csT("Create user sheet"), hint: "{{user}}" })
+            ? renderMenuItem({ id: "cs-user-create-btn", icon: "user", label: csT("Create user sheet"), hint: userDisplayName() })
             : ""
     ];
 
     const moreItems = [
-        renderMenuHeading(csT("Schema")),
-        renderMenuItem({ id: "cs-copy-btn", icon: "copy", label: csT("Copy schema") }),
-        renderMenuItem({ id: "cs-paste-btn", icon: "paste", label: csT("Paste schema…") }),
-        renderMenuItem({ id: "cs-presets-btn", icon: "bookmark", label: csT("Presets…") }),
-        !isUser && !isSideNpc ? renderMenuItem({ id: "cs-components-btn", icon: "puzzle-piece", label: csT("Components…") }) : "",
+        renderMenuItem({ id: "cs-settings-btn", icon: "gear", label: csT("Settings") }),
+        renderMenuItem({ id: "cs-health-menu-btn", icon: "heart-pulse", label: csT("Model health") }),
         MENU_SEPARATOR,
-        renderMenuHeading(isUser || isSideNpc ? csT("This chat") : csT("Card ⇄ Chat"))
+        renderMenuHeading(csT("Templates")),
+        renderMenuItem({ id: "cs-presets-btn", icon: "bookmark", label: csT("Presets…") }),
+        renderMenuItem({ id: "cs-copy-btn", icon: "copy", label: csT("Copy template") }),
+        renderMenuItem({ id: "cs-paste-btn", icon: "paste", label: csT("Paste template…") }),
+        MENU_SEPARATOR,
+        renderMenuHeading(csT("Save & reset"))
     ];
 
     if (isUser) {
-        moreItems.push(renderMenuItem({ id: "cs-reset-user-btn", icon: "rotate-left", label: csT("Reset this chat from the card…"), hint: csT("schema"), danger: true }));
+        moreItems.push(renderMenuItem({ id: "cs-reset-user-btn", icon: "rotate-left", label: csT("Reset this chat from the card…"), hint: csT("template"), danger: true }));
     } else if (isSideNpc) {
         moreItems.push(renderMenuItem({ id: "cs-side-npc-delete-btn", icon: "trash", label: csT("Delete this side NPC…"), danger: true }));
     } else {
@@ -19184,6 +19489,11 @@ function renderSheetHeaderActions(options) {
         }
     }
 
+    moreItems.push(MENU_SEPARATOR);
+    moreItems.push(renderMenuHeading(csT("Advanced")));
+    if (!isUser && !isSideNpc) {
+        moreItems.push(renderMenuItem({ id: "cs-components-btn", icon: "puzzle-piece", label: csT("Components…") }));
+    }
     moreItems.push(renderMenuItem({ id: "cs-mod-to-base-all-btn", icon: "arrow-down-short-wide", label: csT("Fold Mod into Base (all stats)…") }));
     moreItems.push(renderMenuItem({
         id: "cs-mod-to-base-toggle",
@@ -19191,7 +19501,6 @@ function renderSheetHeaderActions(options) {
         label: modToBaseUiEnabled ? csT("Hide per-stat fold column") : csT("Show per-stat fold column"),
         active: modToBaseUiEnabled
     }));
-    moreItems.push(MENU_SEPARATOR);
 
     if (tokenEstimate) {
         moreItems.push(renderMenuItem({
@@ -19202,12 +19511,12 @@ function renderSheetHeaderActions(options) {
         }));
     }
 
+    moreItems.push(MENU_SEPARATOR);
     moreItems.push(renderMenuItem({
         id: "cs-ui-mode-btn",
         icon: "sliders",
         label: isAdvancedUi() ? csT("Switch to Simple mode") : csT("Switch to Advanced mode")
     }));
-    moreItems.push(renderMenuItem({ id: "cs-settings-btn", icon: "gear", label: csT("Settings") }));
 
     return [
         renderHeaderMenu({ key: "edit", icon: "pen", label: csT("Edit"), items: editItems, primary: true }),
@@ -23401,6 +23710,7 @@ function ensureUiModeSetting() {
 function setUiMode(mode) {
     saveExtensionSettings({ uiMode: mode === "simple" ? "simple" : "advanced" });
     applyUiModeClass();
+    refreshExtensionsDrawerStatus();
 
     const sheet = document.getElementById("character-state-overlay");
     if (sheet && sheet.dataset.mode === "view") void reopenCharacterSheet(sheet, "view", sheet._character);
@@ -23816,14 +24126,15 @@ function openSettingsOverlay() {
     overlay.className = "cs-log-overlay";
 
     const settings = getExtensionSettings();
+    const advancedOpen = isAdvancedUi(settings);
 
     const checkboxRow = (id, label, hint, checked) => `
-        <div class="cs-settings-row">
-            <label class="cs-settings-label">
+        <div class="cs-settings-row cs-settings-check-row">
+            <label class="cs-settings-check-label" for="${id}">
                 <input id="${id}" type="checkbox" ${checked ? "checked" : ""} />
                 <span>${label}</span>
             </label>
-            <div class="cs-settings-hint">${hint}</div>
+            ${hint ? `<div class="cs-settings-hint">${hint}</div>` : ""}
         </div>
     `;
 
@@ -23833,137 +24144,145 @@ function openSettingsOverlay() {
                 <div class="cs-log-title">${csIcon("gear")} ${escapeHtml(csT("Character State — Settings"))}</div>
                 <div class="cs-log-subtitle">${csH("Stored in this browser · defaults keep the classic behavior")}</div>
             </div>
-            <div class="cs-log-body" style="padding:16px 20px;">
-                <div class="cs-settings-row">
-                    <label class="cs-settings-label" for="cs-set-ui-language">${escapeHtml(csT("Interface language"))}${getCsLanguage() === "vi" ? " · Interface language" : ""}</label>
-                    <select id="cs-set-ui-language" class="text_pole cs-log-select" style="width:240px;">
-                        <option value="auto" ${settings.uiLanguage !== "en" && settings.uiLanguage !== "vi" ? "selected" : ""}>${escapeHtml(csT("Auto (follow SillyTavern)"))}</option>
-                        <option value="en" ${settings.uiLanguage === "en" ? "selected" : ""}>English</option>
-                        <option value="vi" ${settings.uiLanguage === "vi" ? "selected" : ""}>Tiếng Việt</option>
-                    </select>
-                </div>
-                <div class="cs-settings-row">
-                    <label class="cs-settings-label" for="cs-set-ui-mode">${escapeHtml(csT("Interface"))}</label>
-                    <select id="cs-set-ui-mode" class="text_pole cs-log-select" style="width:240px;">
-                        <option value="simple" ${settings.uiMode === "simple" ? "selected" : ""}>${escapeHtml(csT("Simple"))}</option>
-                        <option value="advanced" ${settings.uiMode !== "simple" ? "selected" : ""}>${escapeHtml(csT("Advanced"))}</option>
-                    </select>
-                    <div class="cs-settings-hint">${escapeHtml(csT("Simple hides the expert controls (card editing, schema and field copy, components, triggers, scenes, relations, change log). Nothing is switched off: everything keeps working in the background."))}</div>
-                </div>
-                <div class="cs-settings-row">
-                    <label class="cs-settings-label" for="cs-set-prompt-detail">${escapeHtml(csT("Prompt detail"))}</label>
-                    <select id="cs-set-prompt-detail" class="text_pole cs-log-select" style="width:240px;">
-                        <option value="standard" ${settings.promptDetail !== "maximum" ? "selected" : ""}>${escapeHtml(csT("Standard"))}</option>
-                        <option value="maximum" ${settings.promptDetail === "maximum" ? "selected" : ""}>${escapeHtml(csT("Maximum (smartest, more tokens)"))}</option>
-                    </select>
-                    <div class="cs-settings-hint">${escapeHtml(csT("Maximum shows the model up to 40,000 characters of custom data (Standard: 8,000) and always sends every group member in full. Best when input tokens are not a concern."))}</div>
-                </div>
-                <div class="cs-settings-row">
-                    <label class="cs-settings-label" for="cs-set-prompt-layout">${escapeHtml(csT("Prompt layout"))}</label>
-                    <select id="cs-set-prompt-layout" class="text_pole cs-log-select" style="width:240px;">
-                        <option value="split" ${settings.promptLayout !== "classic" ? "selected" : ""}>${escapeHtml(csT("Split (stable rules + live values)"))}</option>
-                        <option value="classic" ${settings.promptLayout === "classic" ? "selected" : ""}>${escapeHtml(csT("Classic (one block)"))}</option>
-                    </select>
-                    <div class="cs-settings-hint">${escapeHtml(csT("Split keeps the rules and stat definitions at the start of the prompt, unchanged between turns (providers can cache them), and sends the current values as a small block at the end of the chat. Nothing is left out. Group chats always use Classic."))}</div>
-                </div>
-                <div class="cs-settings-row">
-                    <label class="cs-settings-label" for="cs-set-tool-set">${escapeHtml(csT("Tool set"))}</label>
-                    <select id="cs-set-tool-set" class="text_pole cs-log-select" style="width:240px;">
-                        <option value="lean" ${settings.toolSet !== "full" ? "selected" : ""}>${escapeHtml(csT("Lean (no duplicate tools)"))}</option>
-                        <option value="full" ${settings.toolSet === "full" ? "selected" : ""}>${escapeHtml(csT("Full (every tool, as before 3.4.0)"))}</option>
-                    </select>
-                    <div class="cs-settings-hint">${escapeHtml(csT("Lean does not offer the old UpdateCharacterState tool: state_update does everything it does, and one tool fewer saves input tokens on every request. Calls to the old name still work."))}</div>
-                </div>
-                ${checkboxRow(
-                    "cs-set-model-health",
-                    escapeHtml(csT("Model health light")),
-                    escapeHtml(csT("A dot on the Character Sheet button turns yellow or red when the model keeps breaking the state protocol (fake markers, tool calls written as text, broken JSON…). Click it for details and a Reconcile button.")),
-                    settings.modelHealth !== false
-                )}
-                ${checkboxRow(
-                    "cs-set-hud",
-                    escapeHtml(csT("Show pinned stats above the chat input")),
-                    escapeHtml(csT("Pin stats with ★ on the sheet; they appear as a compact bar with the last change.")),
-                    settings.hudEnabled !== false
-                )}
-                ${checkboxRow(
-                    "cs-set-heuristic",
-                    csH("Heuristic parser (fallback when the model forgets STATE_UPDATE)"),
-                    csH("Detects clear patterns like \"takes 12 damage\" in plain text and applies them. Risk of false positives — recommended only with weak models."),
-                    Boolean(settings.heuristicEnabled)
-                )}
-                ${checkboxRow(
-                    "cs-set-history",
-                    csH("Record stat history (graphs & sparklines)"),
-                    csH("One point per change, capped per stat. User-only data."),
-                    Boolean(settings.historyEnabled)
-                )}
-                ${checkboxRow(
-                    "cs-set-groups",
-                    csH("Show stat groups as tabs"),
-                    csH("Only matters when stats carry a group field."),
-                    Boolean(settings.groupsEnabled)
-                )}
-                ${checkboxRow(
-                    "cs-set-event-cards",
-                    csH("Show state-change cards in chat"),
-                    csH("A styled card appears after every STATE_UPDATE / effect expiry (system message, never sent to the model)."),
-                    Boolean(settings.showEventCards)
-                )}
-                ${checkboxRow(
-                    "cs-set-event-cards-expanded",
-                    escapeHtml(csT("Expand event cards by default")),
-                    csH("Off: each card is one line (who changed + the two biggest moves); click to see every change."),
-                    Boolean(settings.eventCardsExpanded)
-                )}
-                ${checkboxRow(
-                    "cs-set-event-card-snapshot",
-                    escapeHtml(csT("Show the full stat list on event cards")),
-                    csH("Adds a line with EVERY stat's current value inside each card (long for big sheets)."),
-                    Boolean(settings.eventCardSnapshotRow)
-                )}
-                ${checkboxRow(
-                    "cs-set-group-lazy",
-                    csH("Lazy group prompt (token saver)"),
-                    csH("In group chats, members that are not active this turn get a one-line summary instead of their full state; read the full state with state_get. Turn OFF to restore full injection for every member (needed for text-protocol-only models)."),
-                    Boolean(settings.groupLazyLoading)
-                )}
-                ${checkboxRow(
-                    "cs-set-ai-sheet-create",
-                    csH("ARM: let the AI design a sheet once (SHEET_CREATE, this chat only)"),
-                    csH("When armed, the model may (re)define a character's stats and seed custom data IN THIS CHAT via <SHEET_CREATE> / state_create_sheet — for first-time setup of a character whose card has no sheet yet, or a redesign. Definitions stay chat-scoped; the card is NEVER modified (saving it as the card defaults stays manual: ⋯ ▸ Save this chat as the card defaults…). Auto-disarms after one successful create."),
-                    Boolean(settings.aiSheetCreate)
-                )}
+            <div class="cs-log-body cs-settings-body">
+                <section class="cs-settings-section">
+                    <div class="cs-settings-section-title">${csH("Basics")}</div>
+                    <div class="cs-settings-row">
+                        <label class="cs-settings-label" for="cs-set-ui-language">${escapeHtml(csT("Interface language"))}${getCsLanguage() === "vi" ? " · Interface language" : ""}</label>
+                        <select id="cs-set-ui-language" class="text_pole cs-log-select" style="width:240px;">
+                            <option value="auto" ${settings.uiLanguage !== "en" && settings.uiLanguage !== "vi" ? "selected" : ""}>${escapeHtml(csT("Auto (follow SillyTavern)"))}</option>
+                            <option value="en" ${settings.uiLanguage === "en" ? "selected" : ""}>English</option>
+                            <option value="vi" ${settings.uiLanguage === "vi" ? "selected" : ""}>Tiếng Việt</option>
+                        </select>
+                    </div>
+                    <div class="cs-settings-row">
+                        <label class="cs-settings-label" for="cs-set-ui-mode">${escapeHtml(csT("Interface"))}</label>
+                        <select id="cs-set-ui-mode" class="text_pole cs-log-select" style="width:240px;">
+                            <option value="simple" ${settings.uiMode === "simple" ? "selected" : ""}>${escapeHtml(csT("Simple"))}</option>
+                            <option value="advanced" ${settings.uiMode !== "simple" ? "selected" : ""}>${escapeHtml(csT("Advanced"))}</option>
+                        </select>
+                        <div class="cs-settings-hint">${escapeHtml(csT("Simple hides the expert controls (card editing, schema and field copy, components, triggers, scenes, relations, change log). Nothing is switched off: everything keeps working in the background."))}</div>
+                    </div>
+                    ${checkboxRow(
+                        "cs-set-model-health",
+                        escapeHtml(csT("Model health light")),
+                        escapeHtml(csT("A dot on the Sheet button turns yellow or red when the model keeps breaking the state protocol (fake markers, tool calls written as text, broken JSON…). Click it for details and a Reconcile button.")),
+                        settings.modelHealth !== false
+                    )}
+                    ${checkboxRow(
+                        "cs-set-ai-sheet-create",
+                        csH("Let the AI design a sheet once (this chat only)"),
+                        csH("Allows the AI to design stats and custom fields for this chat on its next reply. Your Character Card is never modified, and this turns off automatically once done."),
+                        Boolean(settings.aiSheetCreate)
+                    )}
+                </section>
 
-                <div class="cs-settings-row">
-                    <label class="cs-settings-label" for="cs-set-clock-fallback">${csH("Game clock fallback (+minutes per turn when the model forgets <TIME>)")}</label>
-                    <input id="cs-set-clock-fallback" class="text_pole" type="number" min="0" value="${escapeHtml(settings.clockFallbackMinutes)}" style="width:110px;" />
-                </div>
+                <section class="cs-settings-section">
+                    <div class="cs-settings-section-title">${csH("Display")}</div>
+                    ${checkboxRow(
+                        "cs-set-hud",
+                        escapeHtml(csT("Show pinned stats above the chat input")),
+                        escapeHtml(csT("Pin stats with ★ on the sheet; they appear as a compact bar with the last change.")),
+                        settings.hudEnabled !== false
+                    )}
+                    ${checkboxRow(
+                        "cs-set-event-cards",
+                        csH("Show state-change cards in chat"),
+                        csH("Shows a compact card after each AI stat update or expired effect (visual only, never sent to the AI)."),
+                        Boolean(settings.showEventCards)
+                    )}
+                    ${checkboxRow(
+                        "cs-set-event-cards-expanded",
+                        escapeHtml(csT("Expand event cards by default")),
+                        csH("Off: each card is one line (who changed + the two biggest moves); click to see every change."),
+                        Boolean(settings.eventCardsExpanded)
+                    )}
+                    ${checkboxRow(
+                        "cs-set-event-card-snapshot",
+                        escapeHtml(csT("Show the full stat list on event cards")),
+                        csH("Adds a line with EVERY stat's current value inside each card (long for big sheets)."),
+                        Boolean(settings.eventCardSnapshotRow)
+                    )}
+                    ${checkboxRow(
+                        "cs-set-groups",
+                        csH("Show stat groups as tabs"),
+                        csH("Only matters when stats carry a group field."),
+                        Boolean(settings.groupsEnabled)
+                    )}
+                    ${checkboxRow(
+                        "cs-set-history",
+                        csH("Record stat history (graphs & sparklines)"),
+                        csH("One point per change, capped per stat. User-only data."),
+                        Boolean(settings.historyEnabled)
+                    )}
+                </section>
 
-                <div class="cs-settings-row">
-                    <label class="cs-settings-label" for="cs-set-snapshot-interval">${csH("Auto-snapshot every N chat messages (0 = off)")}</label>
-                    <input id="cs-set-snapshot-interval" class="text_pole" type="number" min="0" value="${escapeHtml(settings.snapshotAutoInterval)}" style="width:110px;" />
-                </div>
-
-                <div class="cs-settings-row">
-                    <label class="cs-settings-label" for="cs-set-audit-cap">${csH("Default audit cap per chat (0 = unlimited)")}</label>
-                    <input id="cs-set-audit-cap" class="text_pole" type="number" min="0" value="${escapeHtml(settings.auditCapDefault)}" style="width:110px;" />
-                </div>
-
-                <div class="cs-settings-row">
-                    <label class="cs-settings-label" for="cs-set-custom-mode">${csH("Default custom display mode for new chats")}</label>
-                    <select id="cs-set-custom-mode" class="text_pole cs-log-select" style="width:140px;">
-                        <option value="ui" ${settings.customModeDefault !== "full" && settings.customModeDefault !== "compact" ? "selected" : ""}>${csH("UI (default)")}</option>
-                        <option value="compact" ${settings.customModeDefault === "compact" ? "selected" : ""}>${csH("Compact")}</option>
-                        <option value="full" ${settings.customModeDefault === "full" ? "selected" : ""}>${csH("Full")}</option>
-                    </select>
-                </div>
-
-                <div class="cs-settings-row">
-                    <label class="cs-settings-label" for="cs-set-user-template">${csH("User State Template (optional JSON stats — used as the default schema when creating the {{user}} sheet, across chats)")}</label>
-                    <textarea id="cs-set-user-template" class="text_pole" rows="4" style="width:100%;font-family:ui-monospace,monospace;font-size:11px;" placeholder='{"HP":{"type":"number","base":10,"min":0,"max":100}}'>${getUserStateTemplate() ? escapeHtml(JSON.stringify(getUserStateTemplate().stats)) : ""}</textarea>
-                    <div class="cs-settings-hint">${csH("Leave empty to keep deriving the user schema from the character/group. Saved globally; never auto-creates a user state.")}</div>
-                </div>
+                <details class="cs-settings-advanced"${advancedOpen ? " open" : ""}>
+                    <summary class="cs-settings-advanced-summary">${csIcon("sliders")} ${csH("Advanced")}</summary>
+                    <div class="cs-settings-advanced-body">
+                        <div class="cs-settings-row">
+                            <label class="cs-settings-label" for="cs-set-prompt-detail">${escapeHtml(csT("Prompt detail"))}</label>
+                            <select id="cs-set-prompt-detail" class="text_pole cs-log-select" style="width:240px;">
+                                <option value="standard" ${settings.promptDetail !== "maximum" ? "selected" : ""}>${escapeHtml(csT("Standard"))}</option>
+                                <option value="maximum" ${settings.promptDetail === "maximum" ? "selected" : ""}>${escapeHtml(csT("Maximum (smartest, more tokens)"))}</option>
+                            </select>
+                            <div class="cs-settings-hint">${escapeHtml(csT("Maximum shows the model up to 40,000 characters of custom data (Standard: 8,000) and always sends every group member in full. Best when input tokens are not a concern."))}</div>
+                        </div>
+                        <div class="cs-settings-row">
+                            <label class="cs-settings-label" for="cs-set-prompt-layout">${escapeHtml(csT("Prompt layout"))}</label>
+                            <select id="cs-set-prompt-layout" class="text_pole cs-log-select" style="width:240px;">
+                                <option value="split" ${settings.promptLayout !== "classic" ? "selected" : ""}>${escapeHtml(csT("Split (stable rules + live values)"))}</option>
+                                <option value="classic" ${settings.promptLayout === "classic" ? "selected" : ""}>${escapeHtml(csT("Classic (one block)"))}</option>
+                            </select>
+                            <div class="cs-settings-hint">${escapeHtml(csT("Split keeps the rules and stat definitions at the start of the prompt, unchanged between turns (providers can cache them), and sends the current values as a small block at the end of the chat. Nothing is left out. Group chats always use Classic."))}</div>
+                        </div>
+                        <div class="cs-settings-row">
+                            <label class="cs-settings-label" for="cs-set-tool-set">${escapeHtml(csT("Tool set"))}</label>
+                            <select id="cs-set-tool-set" class="text_pole cs-log-select" style="width:240px;">
+                                <option value="lean" ${settings.toolSet !== "full" ? "selected" : ""}>${escapeHtml(csT("Lean (no duplicate tools)"))}</option>
+                                <option value="full" ${settings.toolSet === "full" ? "selected" : ""}>${escapeHtml(csT("Full (every tool, as before 3.4.0)"))}</option>
+                            </select>
+                            <div class="cs-settings-hint">${escapeHtml(csT("Lean does not offer the old UpdateCharacterState tool: state_update does everything it does, and one tool fewer saves input tokens on every request. Calls to the old name still work."))}</div>
+                        </div>
+                        ${checkboxRow(
+                            "cs-set-group-lazy",
+                            csH("Compact group prompt (token saver)"),
+                            csH("In group chats, sends a short summary for characters not speaking this turn instead of their full sheet. Turn OFF if your model does not support tool calling."),
+                            Boolean(settings.groupLazyLoading)
+                        )}
+                        ${checkboxRow(
+                            "cs-set-heuristic",
+                            csH("Fallback text parser (when the AI forgets to update stats)"),
+                            csH("Detects clear patterns like \"takes 12 damage\" in plain text and applies them. Risk of false positives — recommended only with weak models."),
+                            Boolean(settings.heuristicEnabled)
+                        )}
+                        <div class="cs-settings-row">
+                            <label class="cs-settings-label" for="cs-set-clock-fallback">${csH("Game clock fallback (+minutes per turn when the AI does not advance time)")}</label>
+                            <input id="cs-set-clock-fallback" class="text_pole" type="number" min="0" value="${escapeHtml(settings.clockFallbackMinutes)}" style="width:110px;" />
+                        </div>
+                        <div class="cs-settings-row">
+                            <label class="cs-settings-label" for="cs-set-snapshot-interval">${csH("Auto-snapshot every N chat messages (0 = off)")}</label>
+                            <input id="cs-set-snapshot-interval" class="text_pole" type="number" min="0" value="${escapeHtml(settings.snapshotAutoInterval)}" style="width:110px;" />
+                        </div>
+                        <div class="cs-settings-row">
+                            <label class="cs-settings-label" for="cs-set-audit-cap">${csH("Default audit cap per chat (0 = unlimited)")}</label>
+                            <input id="cs-set-audit-cap" class="text_pole" type="number" min="0" value="${escapeHtml(settings.auditCapDefault)}" style="width:110px;" />
+                        </div>
+                        <div class="cs-settings-row">
+                            <label class="cs-settings-label" for="cs-set-custom-mode">${csH("Default custom display mode for new chats")}</label>
+                            <select id="cs-set-custom-mode" class="text_pole cs-log-select" style="width:140px;">
+                                <option value="ui" ${settings.customModeDefault !== "full" && settings.customModeDefault !== "compact" ? "selected" : ""}>${csH("UI (default)")}</option>
+                                <option value="compact" ${settings.customModeDefault === "compact" ? "selected" : ""}>${csH("Compact")}</option>
+                                <option value="full" ${settings.customModeDefault === "full" ? "selected" : ""}>${csH("Full")}</option>
+                            </select>
+                        </div>
+                        <div class="cs-settings-row">
+                            <label class="cs-settings-label" for="cs-set-user-template">${csH("Default player sheet template (optional JSON, used for new chats)")}</label>
+                            <textarea id="cs-set-user-template" class="text_pole" rows="4" style="width:100%;font-family:ui-monospace,monospace;font-size:11px;" placeholder='{"HP":{"type":"number","base":10,"min":0,"max":100}}'>${getUserStateTemplate() ? escapeHtml(JSON.stringify(getUserStateTemplate().stats)) : ""}</textarea>
+                            <div class="cs-settings-hint">${csH("Leave empty to keep deriving the player template from the character/group. Saved globally; never auto-creates a user state.")}</div>
+                        </div>
+                    </div>
+                </details>
             </div>
             <div class="cs-log-footer">
                 <button class="cs-chip cs-chip-soft" id="cs-settings-export-btn" type="button">${csIcon("file-export")} ${escapeHtml(csT("Export configuration"))}</button>
@@ -24091,12 +24410,14 @@ function applySettingsToUi() {
     applyUiModeClass();
     document.getElementById("character-state-button")?.remove();
     document.getElementById("cs-extensions-menu-entry")?.remove();
+    ensureExtensionsSettingsDrawer(true);
     createButton();
     refreshCsHud();
     resweepAllEventCardsForced();
 
     const sheet = document.getElementById("character-state-overlay");
     if (sheet && sheet.dataset.mode === "view") void reopenCharacterSheet(sheet, "view", sheet._character);
+    else if (sheet && sheet.dataset.mode === "empty") renderNoChatSheetOverlay(++sheetOpenSequence);
 }
 
 /* =========================================================
@@ -26342,6 +26663,18 @@ if (event_types?.GROUP_UPDATED) {
     eventSource.on(event_types.GROUP_UPDATED, () => setTimeout(async () => {
         await ensureAllGroupCharacterStates();
     }, 300));
+}
+
+for (const apiEvent of [
+    event_types?.ONLINE_STATUS_CHANGED,
+    event_types?.MAIN_API_CHANGED,
+    event_types?.CONNECTION_PROFILE_LOADED,
+]) {
+    if (apiEvent) {
+        eventSource.on(apiEvent, () => {
+            refreshModelHealthIndicator();
+        });
+    }
 }
 
 setTimeout(async () => {
