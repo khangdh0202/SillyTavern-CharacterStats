@@ -1157,7 +1157,10 @@
 /* ST's global stylesheet stretches form controls to width:100% — every
    input in these rows is pinned to auto width or the layout explodes. */
 .cs-edit-stat-row .cs-stat-select {
-    width: auto;
+    /* v3.7.1: ST draws checkboxes itself (appearance: none), so width auto
+       collapsed the box to a thin bar; keep ST's own size */
+    width: var(--mainFontSize, 15px);
+    height: var(--mainFontSize, 15px);
     min-width: 0;
     flex: 0 0 auto;
     display: none;
@@ -1165,8 +1168,10 @@
     accent-color: #2dd4bf;
 }
 
-.cs-edit-stats.cs-select-mode .cs-stat-select {
-    display: inline-block;
+/* v3.7.1 (issue #2): the list is #cs-edit-stats (an id) — the old class
+   selector never matched, so the checkboxes stayed hidden */
+#cs-edit-stats.cs-select-mode .cs-stat-select {
+    display: grid;
 }
 
 .cs-drift-note {
