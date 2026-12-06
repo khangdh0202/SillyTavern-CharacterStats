@@ -7,6 +7,9 @@ import { CS_VI } from "./src/i18n-vi.js";
 import { BUILTIN_PRESET_VARIANTS, buildBuiltinPresetGenres } from "./src/builtin-presets.js";
 import { escapeHtml, formatNumber, formatPlainValue, levenshteinWithin2 } from "./src/text-utils.js";
 import { isPlainJsonObject, diffJsonTree, applyJsonTreeOps } from "./src/json-tree.js";
+import { inferStatType, normalizeBase, normalizeNumberOrNull, clampBaseToStatLimits, normalizeOptions, parseBooleanValue, normalizeInventoryItem, normalizeInventory } from "./src/normalize.js";
+import { customLeafText, flattenLeafMapInto, isDefaultCustomValue, isDefaultCustomLeaf, collectCustomLeafPaths, flattenCustomLeafPaths, countCustomLeaves } from "./src/custom-data.js";
+import { stripJsonFences, repairTruncatedJson, scanEmbeddedJsonRoot } from "./src/json-repair.js";
 
 const { eventSource, event_types } = SillyTavern.getContext();
 
@@ -1080,70 +1083,6 @@ function normalizeStartingState(stored) {
     }
 
     return result;
-}
-
-function inferStatType(value) {
-    if (typeof value === "number") return "number";
-    if (typeof value === "boolean") return "boolean";
-    return "text";
-}
-
-function normalizeBase(value, type) {
-    if (type === "number") {
-        const n = Number(value);
-        return Number.isFinite(n) ? n : 0;
-    }
-    if (type === "boolean") return Boolean(value);
-    return String(value ?? "");
-}
-
-function normalizeNumberOrNull(value) {
-    if (value === null || value === undefined || value === "") return null;
-    const n = Number(value);
-    return Number.isFinite(n) ? n : null;
-}
-
-/*
- * Clamp a Base value into the stat's own dynamic limits. The 0/0 pair
- * keeps the "unlimited" convention (no clamping). Used by the AI
- * base-edit pipeline: the Base is the current value and can never leave
- * the range the user defined for the stat.
- */
-function clampBaseToStatLimits(stat, value) {
-    const min = normalizeNumberOrNull(stat.min);
-    const max = normalizeNumberOrNull(stat.max);
-
-    if (min === 0 && max === 0) return value;
-    if (min !== null && value < min) return min;
-    if (max !== null && value > max) return max;
-
-    return value;
-}
-
-function normalizeOptions(options) {
-    if (!Array.isArray(options)) return [];
-    return [...new Set(options.map(v => String(v)).filter(v => v.trim()))];
-}
-
-/*
- * Boolean stats accept AI values in several shapes. Plain Boolean() is
- * NOT used: the string "false" (and friends) must map to false.
- */
-function parseBooleanValue(value) {
-    if (typeof value === "boolean") return value;
-    if (typeof value === "number") return value !== 0;
-
-    const text = String(value ?? "").trim().toLowerCase();
-
-    if (text === "false" || text === "0" || text === "off" || text === "no") {
-        return false;
-    }
-
-    if (text === "true" || text === "1" || text === "on" || text === "yes") {
-        return true;
-    }
-
-    return Boolean(value);
 }
 
 /* =========================================================
@@ -7589,75 +7528,6 @@ function removeSkillFromState(state, target) {
    INVENTORY HELPERS
 ========================================================= */
 
-function normalizeInventoryItem(item) {
-    if (!item || typeof item !== "object") return null;
-
-    const name = String(item.name ?? "").trim();
-    if (!name) return null;
-
-    let quantity = Number(item.quantity ?? item.qty ?? item.count ?? 1);
-    if (!Number.isFinite(quantity)) quantity = 1;
-
-    quantity = Math.max(0, Math.floor(quantity));
-
-    /* v3.2.2: "equipped": true alone means the item can be equipped */
-    const equippable = item.equippable === true ||
-        (item.equippable === undefined && item.equipped === true);
-
-    return {
-        name,
-        quantity,
-        description: String(item.description ?? ""),
-        equippable,
-        equipped: equippable && Boolean(item.equipped),
-        /* Raw effect definitions; normalized at read time so a nameless
-           entry can fall back to the item name. */
-        effects: Array.isArray(item.effects)
-            ? item.effects.filter(effect => effect && typeof effect === "object")
-            : []
-    };
-}
-
-
-function normalizeInventory(inventory) {
-    if (!Array.isArray(inventory)) return [];
-
-    const result = [];
-
-    for (const item of inventory) {
-        const normalized = normalizeInventoryItem(item);
-        if (!normalized) continue;
-
-        const index = result.findIndex(
-            existing => existing.name === normalized.name
-        );
-
-        if (index >= 0) {
-            result[index].quantity += normalized.quantity;
-
-            if (normalized.description) {
-                result[index].description = normalized.description;
-            }
-
-            result[index].equippable =
-                result[index].equippable || normalized.equippable;
-
-            if (result[index].equippable && normalized.equipped) {
-                result[index].equipped = true;
-            }
-
-            if (!result[index].equippable) {
-                result[index].equipped = false;
-            }
-        } else {
-            result.push(normalized);
-        }
-    }
-
-    return result.filter(item => item.quantity > 0);
-}
-
-
 function addInventoryItem(state, item) {
     const normalized = normalizeInventoryItem(item);
     if (!normalized || normalized.quantity <= 0) {
@@ -10277,12 +10147,6 @@ function auditSectionsDiff(context, entityKey, source, before, after, options = 
     }
 }
 
-function customLeafText(value, max = 80) {
-    if (value === undefined) return "";
-    const text = value !== null && typeof value === "object" ? JSON.stringify(value) : String(value);
-    return text.length > max ? `${text.slice(0, max - 1)}…` : text;
-}
-
 /* v3.1 P3: the audit diff and the event card both flatten the SAME before /
    after custom objects of one update (46% of a turn's CPU on big custom
    data). applyStateUpdate opens a short memo window around those two calls;
@@ -10300,21 +10164,6 @@ function flattenLeafMap(obj, prefix = "") {
     }
 
     return flattenLeafMapInto(obj, prefix, {});
-}
-
-/* accumulator form — no intermediate objects / Object.assign per level */
-function flattenLeafMapInto(obj, prefix, result) {
-    for (const [key, value] of Object.entries(obj || {})) {
-        const path = prefix ? `${prefix}.${key}` : key;
-
-        if (value && typeof value === "object" && !Array.isArray(value)) {
-            flattenLeafMapInto(value, path, result);
-        } else {
-            result[path] = value;
-        }
-    }
-
-    return result;
 }
 
 /* ---- transient applied-event text builders ----------------------- */
@@ -10396,15 +10245,6 @@ function deepMerge(target, source, report = null) {
  * real value; the flat value fills missing/default slots (0, "", "None",
  * false). Returns true when the object changed.
  */
-function isDefaultCustomValue(value) {
-    return value === undefined ||
-        value === null ||
-        value === 0 ||
-        value === false ||
-        value === "" ||
-        value === "None";
-}
-
 function unflattenCustomObject(custom, report = null) {
     if (!custom || typeof custom !== "object" || Array.isArray(custom)) {
         return false;
@@ -10526,34 +10366,6 @@ function extractEmbeddedJsonRoot(text) {
     }
 
     return result;
-}
-
-function scanEmbeddedJsonRoot(text) {
-    /* Scan candidate starts from the END backwards: the first candidate
-       that parses as a complete JSON object is the embedded root block
-       (skips inner braces of nested objects). */
-    let start = text.lastIndexOf("{");
-
-    while (start >= 0) {
-        let parsed;
-        try {
-            parsed = JSON.parse(text.slice(start).trimEnd());
-        } catch {
-            parsed = null;
-        }
-
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            return { root: parsed, start };
-        }
-
-        /* Guard: at index 0 a naive `lastIndexOf("{", -1)` clamps back to 0
-           (the text STARTS with "{") and the loop never terminates — a
-           synchronous infinite loop that froze the whole tab on Save with
-           malformed pure-JSON custom text (v2.0.6). Stop after 0. */
-        start = start > 0 ? text.lastIndexOf("{", start - 1) : -1;
-    }
-
-    return null;
 }
 
 function syncCustomTextFromCustom(state) {
@@ -10812,112 +10624,6 @@ async function processTextToolCalls(context, messageId, text) {
  * bounded tail-trim for cuts inside keys). Recovered payloads go through
  * the exact same validation pipeline as complete ones.
  * -------------------------------------------------------------------- */
-
-/* v3.1 C15: models often wrap block bodies in a markdown fence
-   (```json … ```) — the fence is formatting, not payload. */
-function stripJsonFences(text) {
-    return String(text ?? "")
-        .trim()
-        .replace(/^```[a-zA-Z0-9_-]*\s*/, "")
-        .replace(/\s*```\s*$/, "")
-        .trim();
-}
-
-function closeOpenJson(text, info = null) {
-    /* Append whatever closers the cut-off JSON is missing. Returns null
-       when the text has more closers than openers (garbage, not a cut).
-       `info.dropped` is set when a cut-off fragment had to be removed. */
-    const source = String(text ?? "");
-    const stack = [];
-    let inString = false;
-    let escaped = false;
-    let stringStart = -1;
-
-    for (let index = 0; index < source.length; index++) {
-        const ch = source[index];
-
-        if (inString) {
-            if (escaped) escaped = false;
-            else if (ch === "\\") escaped = true;
-            else if (ch === '"') inString = false;
-            continue;
-        }
-
-        if (ch === '"') {
-            inString = true;
-            stringStart = index;
-            continue;
-        }
-
-        if (ch === "{" || ch === "[") stack.push(ch);
-        else if (ch === "}" || ch === "]") {
-            if (!stack.length) return null;
-            stack.pop();
-        }
-    }
-
-    /* v3.1.2: a cut INSIDE a string ("Mood":"happ of "happy") is a
-       different value, like a cut number (C15) — drop the whole fragment
-       (key + value, array item or key); the notice asks for a resend. */
-    let candidate = inString ? source.slice(0, stringStart) : source;
-    const before = candidate;
-
-    /* A cut right after a comma / colon leaves a dangling fragment no
-       bracket can fix: drop the colon, then the orphaned key, then
-       the comma. */
-    /* v3.1 C15: a number running to the very end of the text may be
-       cut mid-literal ("Gold": 15 of an intended 1500) — applying it
-       would be a DIFFERENT value. Drop that key/value (or array item);
-       the notice already tells the model to resend missing values. */
-    candidate = candidate
-        .replace(/,?\s*"(?:[^"\\]|\\.)*"\s*:\s*-?\d+(?:\.\d*)?(?:[eE][+-]?\d*)?\s*$/, "")
-        .replace(/,\s*-?\d+(?:\.\d*)?(?:[eE][+-]?\d*)?\s*$/, "");
-
-    /* v3.1.1 K10: only an ORPHANED KEY is dropped — a string in key
-       position of an object (after "{" or ","). A complete value
-       ("Mood":"happy") or array item (["brave","tired") is data. */
-    candidate = candidate.replace(/:\s*$/, "");
-    if (stack[stack.length - 1] === "{") {
-        candidate = candidate.replace(/([{,]\s*)"(?:[^"\\]|\\.)*"\s*$/, "$1");
-    }
-    candidate = candidate.replace(/,\s*$/, "");
-
-    if (info && (inString || candidate.trim() !== before.trim())) info.dropped = true;
-
-    while (stack.length) {
-        candidate += stack.pop() === "{" ? "}" : "]";
-    }
-
-    return candidate;
-}
-
-function repairTruncatedJson(rawBody, maxTrim = 400) {
-    const body = stripJsonFences(rawBody);
-
-    if (!body) return null;
-
-    const limit = Math.min(maxTrim, body.length);
-
-    for (let trim = 0; trim <= limit; trim++) {
-        const slice = trim ? body.slice(0, body.length - trim) : body;
-        const info = { dropped: false };
-        const candidate = closeOpenJson(slice, info);
-
-        if (candidate === null) continue;
-
-        try {
-            const parsed = JSON.parse(candidate);
-
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                return { payload: parsed, trimmed: trim > 0 || info.dropped, repaired: candidate !== slice };
-            }
-        } catch {
-            /* keep trimming toward the last well-formed prefix */
-        }
-    }
-
-    return null;
-}
 
 function findTruncatedStateBlock(text) {
     const source = String(text ?? "");
@@ -12229,13 +11935,6 @@ function resolvePromptCustomMode(context = SillyTavern.getContext()) {
     return getCustomDisplayMode(context) === "full" ? "full" : "compact";
 }
 
-function isDefaultCustomLeaf(value) {
-    if (typeof value === "number") return value === 0;
-    if (typeof value === "boolean") return value === false;
-    if (typeof value === "string") return value === "" || value === "None";
-    return false;
-}
-
 /*
  * Walk the custom object and produce lines like
  *   quest_tracker.events.bosses_defeated=3
@@ -12668,27 +12367,6 @@ function renderCustomViewHtml(state, isEditing, mode, entityKey = null) {
    The map is injected into the CUSTOM section so the model sees the
    exact pairs of THIS character and nothing else.
 ========================================================= */
-
-function collectCustomLeafPaths(node, prefix = "", result = []) {
-    if (!node || typeof node !== "object") return result;
-
-    if (Array.isArray(node)) {
-        if (prefix) result.push(prefix);
-        return result;
-    }
-
-    for (const [key, value] of Object.entries(node)) {
-        const path = prefix ? `${prefix}.${key}` : key;
-
-        if (value && typeof value === "object") {
-            collectCustomLeafPaths(value, path, result);
-        } else {
-            result.push(path);
-        }
-    }
-
-    return result;
-}
 
 function tokenizeForSync(text) {
     return String(text ?? "")
@@ -17140,27 +16818,6 @@ function openScenesModal() {
 
 /* ---- Custom field metadata editor (B2) ---------------------------- */
 
-function flattenCustomLeafPaths(value, prefix = "", out = []) {
-    if (!value || typeof value !== "object") return out;
-
-    if (Array.isArray(value)) {
-        out.push(prefix);
-        return out;
-    }
-
-    for (const [key, child] of Object.entries(value)) {
-        const path = prefix ? `${prefix}.${key}` : key;
-
-        if (child && typeof child === "object" && !Array.isArray(child)) {
-            flattenCustomLeafPaths(child, path, out);
-        } else {
-            out.push(path);
-        }
-    }
-
-    return out;
-}
-
 function openCustomFieldMetaModal(character) {
     const context = SillyTavern.getContext();
 
@@ -20433,20 +20090,6 @@ function closeAllSheetMenus(overlay, except = null) {
         if (popover) popover.hidden = true;
         menu.querySelector(".cs-menu-trigger")?.setAttribute("aria-expanded", "false");
     }
-}
-
-function countCustomLeaves(node, limit = 100000) {
-    let count = 0;
-    const stack = [node];
-
-    while (stack.length && count < limit) {
-        const current = stack.pop();
-        if (!current || typeof current !== "object") { count += 1; continue; }
-        if (Array.isArray(current)) { count += 1; continue; }
-        for (const value of Object.values(current)) stack.push(value);
-    }
-
-    return count;
 }
 
 function hydrateLazyCustomPanel(overlay) {
