@@ -102,6 +102,11 @@ export function isUnsafeMergeKey(key) {
     return UNSAFE_PROTO_KEYS.has(String(key));
 }
 
+/* v3.7.2: an object from the source always lands as an object. A primitive
+   (or array) target slot is replaced — assigning keys onto a string threw a
+   TypeError in module (strict) code: the customText sync aborted a whole
+   STATE_UPDATE mid-way, SHEET_CREATE custom seeding would throw. STATE_UPDATE
+   payloads never reach this case: CUSTOM_TYPE_DRIFT (#38) drops them first. */
 export function deepMerge(target, source, report = null) {
     for (const key of Object.keys(source)) {
         if (isUnsafeMergeKey(key)) {
@@ -109,7 +114,7 @@ export function deepMerge(target, source, report = null) {
             continue;
         }
         if (source[key] && typeof source[key] === "object" && !Array.isArray(source[key])) {
-            if (!target[key]) target[key] = {};
+            if (!target[key] || typeof target[key] !== "object" || Array.isArray(target[key])) target[key] = {};
             deepMerge(target[key], source[key]);
         } else {
             target[key] = source[key];
