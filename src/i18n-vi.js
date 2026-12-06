@@ -853,5 +853,9 @@ export const CS_VI = {
     "Fallback text parser (when the AI forgets to update stats)": "Đọc văn bản dự phòng (khi AI quên cập nhật chỉ số)",
     "Game clock fallback (+minutes per turn when the AI does not advance time)": "Đồng hồ dự phòng (+phút mỗi lượt khi AI không tự tăng thời gian)",
     "Default player sheet template (optional JSON, used for new chats)": "Mẫu bảng người chơi mặc định (JSON tuỳ chọn, dùng cho chat mới)",
-    "Leave empty to keep deriving the player template from the character/group. Saved globally; never auto-creates a user state.": "Để trống để tự lấy mẫu người chơi từ nhân vật/nhóm. Lưu toàn cục; không bao giờ tự tạo bảng người chơi."
+    "Leave empty to keep deriving the player template from the character/group. Saved globally; never auto-creates a user state.": "Để trống để tự lấy mẫu người chơi từ nhân vật/nhóm. Lưu toàn cục; không bao giờ tự tạo bảng người chơi.",
+    /* v3.7.1 */
+    "Component apply failed: {error}": "Áp component thất bại: {error}",
+    "Component \"{name}\": this character already has every field — nothing to add.": "Component \"{name}\": nhân vật này đã có đủ các chỉ số — không có gì để thêm.",
+    "Component \"{name}\": {n} field(s) added, {m} already there (kept as they are).": "Component \"{name}\": đã thêm {n} chỉ số, {m} chỉ số đã có sẵn (giữ nguyên)."
 };

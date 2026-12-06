@@ -17390,6 +17390,64 @@ function applyComponentToSchema(startingState, component) {
     return { ok: true, added, skipped };
 }
 
+/* v3.7.1 (issue #1): the stat definitions the user currently SEES for a
+   character — same source order as the merge paste (chat runtime first,
+   then the card; {{user}} / side NPCs have no card). */
+function getLocalStatDefinitions(character, context = SillyTavern.getContext()) {
+    const stateKey = getStateEntityKey(character);
+    const runtimeStats = stateKey ? context.chatMetadata?.character_states?.[stateKey]?.stats : null;
+
+    if (runtimeStats && typeof runtimeStats === "object" && Object.keys(runtimeStats).length) return runtimeStats;
+
+    const noCard = isUserEntity(character) || Boolean(character?.csSideNpc);
+    const starting = noCard && getStoredUserState(context) ? getStoredUserState(context) : getStartingState(character);
+
+    return starting?.stats && typeof starting.stats === "object" ? starting.stats : {};
+}
+
+/* v3.7.1 (issue #1): Apply of a component. Adds ONLY the fields the
+   character does not have yet (invariant 26: never overwrites an existing
+   definition or value) through the tested merge paste. The schema goes
+   straight to the paste — the user's clipboard is not touched. Before:
+   the handler wrote a schema with a wrong format marker to the
+   clipboard, which the parser never accepted, so Apply always failed. */
+async function applyComponentToCharacter(character, component) {
+    const fields = component?.fields && typeof component.fields === "object" && !Array.isArray(component.fields)
+        ? component.fields
+        : null;
+
+    if (!character || !fields) return { ok: false, added: [], skipped: [], reason: "component fields are missing" };
+
+    const normalized = normalizeStartingState({
+        stats: structuredClone(fields),
+        skills: [], inventory: [], custom: {}, customText: ""
+    });
+
+    const existing = getLocalStatDefinitions(character);
+    const missing = {};
+    const skipped = [];
+
+    for (const [name, definition] of Object.entries(normalized.stats || {})) {
+        if (Object.prototype.hasOwnProperty.call(existing, name)) skipped.push(name);
+        else missing[name] = definition;
+    }
+
+    const added = Object.keys(missing);
+    if (!added.length) return { ok: true, added, skipped };
+
+    const state = { stats: missing, skills: [], inventory: [], custom: {}, customText: "", effects: [] };
+
+    await pasteCharacterSchema(character, "merge", JSON.stringify({
+        format: CHARACTER_SCHEMA_FORMAT,
+        version: CHARACTER_SCHEMA_VERSION,
+        character: {},
+        startingState: structuredClone(state),
+        runtimeState: state
+    }));
+
+    return { ok: true, added, skipped };
+}
+
 /* ---- Components manager overlay ------------------------------------ */
 
 function openComponentManager(character) {
@@ -17544,25 +17602,34 @@ function openComponentManager(character) {
                 return;
             }
 
-            /* Reuse the tested paste pipeline: build a v2 schema carrying
-               ONLY the component's stat definitions. */
-            const schema = {
-                format: "v2",
-                startingState: {
-                    stats: structuredClone(component.fields),
-                    skills: [], inventory: [], custom: {}, customText: ""
-                }
-            };
+            /* v3.7.1 (issue #1): no paste-mode dialog — a component only
+               ever adds the fields that are missing */
+            let result;
 
-            await navigator.clipboard.writeText(JSON.stringify(schema, null, 2));
+            try {
+                result = await applyComponentToCharacter(character, component);
+            } catch (error) {
+                console.error("[Character State] Component apply failed:", error);
+                csToast.error(csT("Component apply failed: {error}", { error: error.message || error }));
+                return;
+            }
 
-            const mode = await promptPasteMode(component.name || "component");
+            if (!result.ok) {
+                csToast.error("Component fields are missing.");
+                return;
+            }
 
-            if (!mode) return;
+            if (!result.added.length) {
+                csToast.info(csT("Component \"{name}\": this character already has every field — nothing to add.", { name: component.name }));
+                return;
+            }
 
-            await pasteCharacterSchema(character, mode);
+            csToast.success(result.skipped.length
+                ? csT("Component \"{name}\": {n} field(s) added, {m} already there (kept as they are).", { name: component.name, n: result.added.length, m: result.skipped.length })
+                : csT("Component \"{name}\" applied (missing stats added).", { name: component.name }));
 
-            csToast.success(csT("Component \"{name}\" applied (missing stats added).", { name: component.name }));
+            overlay.remove();
+            openCharacterSheet("view", character);
             return;
         }
 
@@ -20062,6 +20129,8 @@ globalThis.__csFeaturesForTests = {
     readHealthBaseline: (...args) => readHealthBaseline(...args),
     reconcileRequestMatches: (...args) => reconcileRequestMatches(...args),
     get pendingReconcile() { return pendingReconcile; },
+    /* v3.7.1 */
+    applyComponentToCharacter: (...args) => applyComponentToCharacter(...args),
     /* v3.5.0 */
     ensureUiModeSetting: () => ensureUiModeSetting(),
     isAdvancedUi: () => isAdvancedUi(),
