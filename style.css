@@ -1188,6 +1188,13 @@
     display: grid;
 }
 
+/* v3.7.1: with Select on, "Save as component" made the two-column button
+   grid wider than a phone screen (sideways scroll in the editor) */
+@media (max-width: 480px) {
+    .cs-add-stat-wrap { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .cs-add-stat-wrap .cs-clear-all-btn { white-space: normal; padding: 6px 8px; }
+}
+
 .cs-drift-note {
     display: block;
     margin-top: 8px;
