@@ -2744,7 +2744,11 @@ async function applySheetCreate(context, character, payload) {
     let customKeys = [];
 
     if (payload?.custom && typeof payload.custom === "object" && !Array.isArray(payload.custom)) {
-        const incoming = unflattenCustomObject(structuredClone(payload.custom));
+        /* v3.7.2: unflattenCustomObject rewrites the object IN PLACE and returns
+           true/false — using its return value as the data dropped the whole
+           custom seed (Object.keys(false) = []) since v2.0.19. */
+        const incoming = structuredClone(payload.custom);
+        unflattenCustomObject(incoming);
 
         customKeys = Object.keys(incoming);
 
