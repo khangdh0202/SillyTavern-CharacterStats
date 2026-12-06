@@ -1702,7 +1702,9 @@ body > [id^="cs-"][id$="-overlay"] :focus-visible,
     .cs-character-icon { width: 34px; height: 34px; border-radius: 10px; font-size: 15px; }
     .cs-character-name { font-size: 16px; }
     .cs-subtitle { display: none; }
-    .cs-header-actions { width: 100%; justify-content: flex-start; margin-top: 0; }
+    /* v3.7.1: wrap — with the mode pill the row was wider than a phone and
+       the last buttons (World, more, close) were off screen */
+    .cs-header-actions { width: 100%; justify-content: flex-start; margin-top: 0; flex-wrap: wrap; row-gap: 6px; }
     .cs-chip-label { display: none; }
     .cs-chip { height: 32px; }
     .cs-menu-trigger:not(.cs-chip-icon) { padding: 0 10px; }
