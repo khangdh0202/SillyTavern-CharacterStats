@@ -17493,7 +17493,7 @@ function openComponentManager(character) {
 
         body.innerHTML = components.length
             ? components.map(component => `
-                <div class="cs-component-row">
+                <div class="cs-log-row cs-component-row">
                     <span class="cs-log-main"><b>${escapeHtml(component.name)}</b> · ${csH("{n} stat fields", { n: Object.keys(component.fields || {}).length })}</span>
                     <button class="cs-chip cs-chip-accent" data-component-apply="${escapeHtml(component.id)}" type="button">${csH("Apply")}</button>
                     <button class="cs-chip" data-component-copy="${escapeHtml(component.id)}" type="button">${csH("Copy JSON")}</button>
