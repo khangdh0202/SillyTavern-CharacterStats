@@ -128,3 +128,167 @@ export function normalizeInventory(inventory) {
 
     return result.filter(item => item.quantity > 0);
 }
+
+const TRIGGER_ACTIONS = new Set(["toast", "system_message", "queue_ai_notice"]);
+
+/*
+ * Trigger shapes (B4 — both supported, one internal model):
+ *   legacy: { when, action: "toast|system_message|queue_ai_notice", message }
+ *   new:    { when, event: "state.milestone"?, actions: [ "queue_ai_notice" |
+ *             { type: "toast|system_message|queue_ai_notice", message } ] }
+ * condition → event → actions[]: the (optional) event is emitted on the
+ * state event bus, then every allowed action runs generically. The AI
+ * cannot modify triggers — user-owned definitions.
+ */
+export function normalizeTriggers(triggers) {
+    if (!Array.isArray(triggers)) return [];
+
+    const normalized = [];
+
+    for (const trigger of triggers) {
+        if (!trigger || typeof trigger !== "object") continue;
+        if (typeof trigger.when !== "string" || !trigger.when.trim()) continue;
+
+        const entry = {
+            when: String(trigger.when).trim(),
+            event: typeof trigger.event === "string" && trigger.event.trim()
+                ? String(trigger.event).trim()
+                : null,
+            actions: []
+        };
+
+        /* Legacy single action. */
+        if (TRIGGER_ACTIONS.has(trigger.action)) {
+            entry.actions.push({
+                type: trigger.action,
+                message: String(trigger.message ?? "")
+            });
+        }
+
+        /* New actions[] (array of strings or objects). */
+        if (Array.isArray(trigger.actions)) {
+            for (const action of trigger.actions) {
+                if (typeof action === "string") {
+                    if (!TRIGGER_ACTIONS.has(action)) continue;
+                    entry.actions.push({ type: action, message: String(trigger.message ?? "") });
+                    continue;
+                }
+
+                if (action && typeof action === "object" && TRIGGER_ACTIONS.has(action.type)) {
+                    entry.actions.push({
+                        type: action.type,
+                        message: String(action.message ?? "")
+                    });
+                }
+            }
+        }
+
+        if (!entry.actions.length && !entry.event) continue;
+
+        normalized.push(entry);
+    }
+
+    return normalized;
+}
+
+export function normalizeStartingState(stored) {
+    const result = {
+        stats: {},
+        custom: stored?.custom && typeof stored.custom === "object" ? structuredClone(stored.custom) : {},
+        customText: typeof stored?.customText === "string" ? stored.customText : "",
+        skills: Array.isArray(stored?.skills) ? structuredClone(stored.skills) : [],
+        inventory: Array.isArray(stored?.inventory) ? structuredClone(stored.inventory) : []
+    };
+
+    const rawStats = stored?.stats && typeof stored.stats === "object" ? stored.stats : {};
+
+    /* Tolerate external/legacy layouts: stats may arrive as an ARRAY of
+       { name, base, ... } entries (flat imported schemas) or as an object
+       keyed by index ("0", "1", ...). Every stat is re-keyed by its real
+       name so a single canonical object layout is used everywhere. */
+    const statEntries = Array.isArray(rawStats)
+        ? rawStats.map(entry => [String(entry?.name ?? ""), entry])
+        : Object.entries(rawStats);
+
+    for (const [key, rawValue] of statEntries) {
+        const source = rawValue && typeof rawValue === "object" ? rawValue : { base: rawValue };
+        const statName = typeof source.name === "string" && source.name.trim()
+            ? source.name.trim()
+            : String(key || "").trim();
+
+        if (!statName) continue;
+
+        const type = source.type || inferStatType(source.base);
+
+        const stat = {
+            name: statName,
+            description: String(source.description || ""),
+            type,
+            base: normalizeBase(source.base, type),
+            mod: type === "number" && Number.isFinite(Number(source.mod)) ? Number(source.mod) : 0,
+            onChange: String(source.onChange || "")
+        };
+
+        /* Presentation-only grouping metadata (optional). */
+        if (typeof source.group === "string" && source.group.trim()) {
+            stat.group = source.group.trim();
+        }
+
+        /* User-configured auto-event triggers (optional). */
+        const triggers = normalizeTriggers(source.triggers);
+        if (triggers.length) {
+            stat.triggers = triggers;
+        }
+
+        /* AI base-edit permission flag (optional, user-controlled). */
+        if (source.aiBaseEdit === true) {
+            stat.aiBaseEdit = true;
+        }
+
+        /* Explicit stat ⇄ custom sync pairs (optional). */
+        if (Array.isArray(source.syncCustom) && source.syncCustom.length) {
+            stat.syncCustom = source.syncCustom
+                .map(path => String(path ?? "").trim())
+                .filter(Boolean);
+        }
+
+        if (type === "number") {
+            stat.min = normalizeNumberOrNull(source.min);
+            stat.max = normalizeNumberOrNull(source.max);
+            stat.unit = String(source.unit || "");
+            stat.progressBar = {
+                enabled: Boolean(source.progressBar?.enabled),
+                color: source.progressBar?.color || "#2dd4bf",
+                negativeColor: String(source.progressBar?.negativeColor || "")
+            };
+        }
+
+        if (type === "choice") {
+            stat.options = normalizeOptions(source.options);
+            if (stat.options.length && !stat.options.includes(stat.base)) {
+                stat.base = stat.options[0];
+            }
+        }
+
+        if (type === "boolean") {
+            stat.base = Boolean(source.base);
+        }
+
+        /* Later duplicates win (source order is preserved). */
+        result.stats[statName] = stat;
+    }
+
+    if (typeof stored?.relationship === "string" && !result.stats.Relationship) {
+        result.stats.Relationship = {
+            name: "Relationship",
+            description: "Current relationship with the target.",
+            type: "choice",
+            base: stored.relationship,
+            mod: 0,
+            options: ["Unknown", "Friendly", "Neutral", "Hostile", "Enemy", "Ally"],
+            onChange: ""
+        };
+    }
+
+    return result;
+}

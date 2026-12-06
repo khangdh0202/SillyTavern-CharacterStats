@@ -19,7 +19,7 @@ export function flattenLeafMapInto(obj, prefix, result) {
     return result;
 }
 
-export function isDefaultCustomValue(value) {
+function isDefaultCustomValue(value) {
     return value === undefined ||
         value === null ||
         value === 0 ||
@@ -89,4 +89,122 @@ export function countCustomLeaves(node, limit = 100000) {
     }
 
     return count;
+}
+
+/* v2.0.22 (hardening D1/IN01): AI-supplied merge keys must never touch
+   engine-critical object machinery. "constructor"/"prototype" only shadow
+   harmlessly on plain objects, but "__proto__" assignment can rewrite
+   prototypes (global pollution), so these keys are dropped wherever
+   AI-controlled data is merged or unflattened. */
+const UNSAFE_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function isUnsafeMergeKey(key) {
+    return UNSAFE_PROTO_KEYS.has(String(key));
+}
+
+export function deepMerge(target, source, report = null) {
+    for (const key of Object.keys(source)) {
+        if (isUnsafeMergeKey(key)) {
+            report?.unsafeKeys.push(key);
+            continue;
+        }
+        if (source[key] && typeof source[key] === "object" && !Array.isArray(source[key])) {
+            if (!target[key]) target[key] = {};
+            deepMerge(target[key], source[key]);
+        } else {
+            target[key] = source[key];
+        }
+    }
+    return target;
+}
+
+/*
+ * Some models send custom updates with dotted paths as LITERAL keys
+ * ({"quest_tracker.version": 3}) instead of nested objects. Those flat
+ * keys are converted into the real nested structure wherever custom data
+ * is read or written, so the object can never hold both shapes at once.
+ * Conflict rule: the existing nested value wins when it already holds a
+ * real value; the flat value fills missing/default slots (0, "", "None",
+ * false). Returns true when the object changed.
+ */
+export function unflattenCustomObject(custom, report = null) {
+    if (!custom || typeof custom !== "object" || Array.isArray(custom)) {
+        return false;
+    }
+
+    const flatKeys = Object.keys(custom).filter(key => key.includes("."));
+    if (!flatKeys.length) return false;
+
+    let changed = false;
+
+    for (const key of flatKeys) {
+        const segments = key
+            .split(".")
+            .map(segment => segment.trim())
+            .filter(Boolean);
+
+        if (segments.length < 2) continue;
+
+        if (segments.some(isUnsafeMergeKey)) {
+            /* v2.0.22 (IN01): a dotted path through engine-critical keys
+               (__proto__ etc.) is hostile input — drop it, never build it.
+               v2.0.24: report the skip so the model can be taught. */
+            delete custom[key];
+            changed = true;
+            report?.unsafeKeys.push(key);
+            continue;
+        }
+
+        const value = custom[key];
+        delete custom[key];
+        changed = true;
+
+        let node = custom;
+        let conflict = null;
+
+        for (let i = 0; i < segments.length - 1; i++) {
+            const segment = segments[i];
+
+            if (node[segment] && typeof node[segment] === "object" && !Array.isArray(node[segment])) {
+                node = node[segment];
+            } else if (node[segment] === undefined || node[segment] === null ||
+                node[segment] === "" || node[segment] === 0 ||
+                node[segment] === false || node[segment] === "None") {
+                /* missing/default slot: the flat value fills it (documented
+                   conflict rule) */
+                node[segment] = {};
+                node = node[segment];
+            } else {
+                /* v2.0.24 (B5): the parent holds a REAL value — silently
+                   replacing it (old behavior) lost that value. Skip the
+                   path and report the conflict instead. */
+                report?.conflicts.push({
+                    path: key,
+                    parentPath: segments.slice(0, i + 1).join("."),
+                    existing: String(node[segment]).slice(0, 40)
+                });
+                conflict = true;
+                break;
+            }
+        }
+
+        if (conflict) {
+            /* restore the flat key — least surprise for the payload */
+            custom[key] = value;
+            continue;
+        }
+
+        const leaf = segments[segments.length - 1];
+        const existing = node[leaf];
+
+        if (existing === undefined) {
+            node[leaf] = value;
+        } else if (isDefaultCustomValue(existing) && !isDefaultCustomValue(value)) {
+            node[leaf] = value;
+        }
+        /* Both hold real values: the existing nested value (canonical)
+           wins; the flat duplicate is dropped. */
+    }
+
+    return changed;
 }
