@@ -35,6 +35,13 @@
 #cs-effect-modal-overlay {
     position: fixed;
     inset: 0;
+    /* v3.7.1: at 1000px and below ST makes <body> fixed, so <html> (the
+       containing block, it has a transform) is 0px tall and inset: 0 gave
+       the overlay no height: between 701 and 1000px the window was
+       centered around the top edge and its upper half was cut off */
+    height: 100vh;
+    height: 100dvh;
+    box-sizing: border-box;
     z-index: 999999;
     display: flex;
     align-items: center;
@@ -850,6 +857,13 @@
 .cs-log-overlay {
     position: fixed;
     inset: 0;
+    /* v3.7.1: at 1000px and below ST makes <body> fixed, so <html> (the
+       containing block, it has a transform) is 0px tall and inset: 0 gave
+       the overlay no height: between 701 and 1000px the window was
+       centered around the top edge and its upper half was cut off */
+    height: 100vh;
+    height: 100dvh;
+    box-sizing: border-box;
     z-index: 1100000;
     display: flex;
     align-items: center;
