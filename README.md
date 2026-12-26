@@ -18,6 +18,14 @@
 
 You play the story. The extension keeps the ledger.
 
+## What's new
+
+**v3.7.2** — two fixes: a sheet drafted by the AI keeps its custom data, and a custom data update no longer stops halfway.
+
+**v3.7.0** — Character State in the Extensions panel, and a warning when no API is connected.
+
+Every version: [CHANGELOG.md](CHANGELOG.md).
+
 ## Why you want it
 
 | Without | With Character State |

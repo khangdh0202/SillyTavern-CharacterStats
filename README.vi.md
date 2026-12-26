@@ -18,6 +18,14 @@
 
 Bạn chơi truyện. Extension lo phần sổ sách.
 
+## Có gì mới
+
+**v3.7.2** — hai sửa lỗi: sheet do AI soạn giữ đủ dữ liệu custom, và cập nhật dữ liệu custom không còn dừng giữa chừng.
+
+**v3.7.0** — Character State trong bảng Extensions, và cảnh báo khi chưa kết nối API.
+
+Mọi phiên bản: [CHANGELOG.vi.md](CHANGELOG.vi.md).
+
 ## Vì sao bạn cần nó
 
 | Không có | Có Character State |
