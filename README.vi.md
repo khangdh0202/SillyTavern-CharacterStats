@@ -20,7 +20,7 @@ Bạn chơi truyện. Extension lo phần sổ sách.
 
 ## Có gì mới
 
-**v3.7.2** — hai sửa lỗi: sheet do AI soạn giữ đủ dữ liệu custom, và cập nhật dữ liệu custom không còn dừng giữa chừng.
+**v3.7.3** — đồng hồ chạy đúng nhịp hơn và mỗi câu trả lời chỉ tính một lần, cập nhật chạy được trong chat Storyline khi không có function calling, và "Thay toàn bộ" hoàn tác được.
 
 **v3.7.0** — Character State trong bảng Extensions, và cảnh báo khi chưa kết nối API.
 
@@ -116,6 +116,7 @@ Chạy độc lập được, và kết hợp được với các extension cùn
 
 📖 **[USER_GUIDE.vi.md](USER_GUIDE.vi.md)** — hướng dẫn đầy đủ tiếng Việt: mọi tính năng, mọi setting, từng bước.
 🌐 **[USER_GUIDE.md](USER_GUIDE.md)** — full manual in English.
+🧪 **[Model AI đã thử](https://github.com/khangdh0202/SillyTavern-Storyline/blob/main/MODELS.vi.md)** — cài đặt nên dùng và kết quả (chung cho cả bộ extension).
 
 ## 🐞 Báo lỗi & hỗ trợ
 

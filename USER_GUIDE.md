@@ -139,7 +139,10 @@ Effects are temporary modifiers kept **separate** from base/mod:
 ## 8. The game clock
 
 - The clock counts **in-game minutes** from the story's start, per chat. The badge shows the calendar view, e.g. **Day 3 · 22:07** (a ⏸ icon when paused).
-- The AI advances it every turn. Going backwards is rejected. Forgetting to send time freezes the clock (marked *stale*) — it never invents time on its own.
+- The AI advances it with every reply. It is told to count only what the reply covers: about **1–5 minutes** for a short exchange, **10–30 minutes** for a longer scene, and hours only when the story travels, sleeps, waits or skips ahead.
+- Each reply counts **once**: when the AI both uses the time tool and writes a time, only the tool counts. Traveling and then sleeping in the same reply still adds up.
+- Going backwards is rejected. If the AI forgets the time, the clock stays where it is (marked *stale*), unless you set a fallback in Settings.
+- Still too fast or too slow? Click the badge to correct the time, or pause the clock.
 - Click the badge to open the clock editor: day / hour / minute fields, **+10 min · +1 hour · +8 hours (sleep) · Next morning**, a live preview, **Pause** (the AI cannot change the time) and the **Calendar** (day length, hour a day starts, days per season, season names).
 - Swiping or deleting a message restores the clock to match.
 
@@ -151,7 +154,9 @@ You don't need to memorize any of this to play — but knowing it helps you writ
 - The AI answers normally, then reports its changes through a structured update (or a tool call, when your model supports function calling — detected automatically).
 - The extension validates everything: unknown stat keys are rejected (with the closest real keys suggested), values are clamped to limits, permissions are checked, and any rejection becomes a short "notice" the AI reads next turn so it can self-correct.
 - The AI can also: query recent changes on demand, create side NPCs / scenes / the user sheet (only when you asked), advance time with semantic ops, and register relationships.
-- If the model supports native tool calling it gets proper tools; otherwise it writes simple text blocks — both paths are equal, and text tool calls written inside the message are executed too (with de-duplication).
+- If the model supports native tool calling it gets proper tools; otherwise it writes simple text blocks. Both paths can do the same things, and text tool calls written inside the message are executed too (with de-duplication). Whichever is used, a model can forget to report a change; how often depends on the model and on whether it is allowed to think ([test results](https://github.com/khangdh0202/SillyTavern-Storyline/blob/main/MODELS.md)).
+- Inside a [Storyline](https://github.com/khangdh0202/SillyTavern-Storyline) chat both paths work the same way.
+- An update aimed at your persona's name reaches the {{user}} sheet, unless a character or side NPC has the same name.
 - Several safety recoveries exist for common model failures: a state update cut off by the token limit is salvaged and partially applied; blocks mimicking the system's own event markers are discarded (never applied) with a lesson attached.
 
 **Multiple characters at once**: one update can target several characters — handy in group scenes.

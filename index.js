@@ -69,6 +69,11 @@ function isUserTargetName(name) {
     return token === "user" || token === "you" || token === USER_STATE_KEY.toLowerCase();
 }
 
+function isPersonaName(name) {
+    const persona = String(SillyTavern.getContext()?.name1 ?? "").trim().toLowerCase();
+    return !!persona && String(name ?? "").trim().toLowerCase() === persona;
+}
+
 function isUserStateTarget(target) {
     if (isUserEntity(target)) return true;
     if (typeof target === "string") return isUserTargetName(target);
@@ -3671,7 +3676,7 @@ globalThis.CharacterStateAPI = {
        orchestrator). Character State never imports Storyline.
        ========================================================= */
     apiVersion: 1,
-    capabilities: ["entities", "state", "scene", "time", "relationships", "history", "update", "events"],
+    capabilities: ["entities", "state", "scene", "time", "relationships", "history", "update", "events", "text_protocol"],
     integration: {
         resolveCharacter: (name, context) => {
             const character = resolveStateUpdateCharacter(String(name ?? "").trim());
@@ -3840,6 +3845,10 @@ globalThis.CharacterStateAPI = {
                 paused: Boolean(ctx.chatMetadata?.[CLOCK_PAUSED_KEY])
             };
         },
+        textProtocol: (context) => getTextProtocol(context || SillyTavern.getContext()),
+        /* The [CSEVENT:...] lines that keep the cards in a saved message are not
+           story text: an extension reading the chat for its own prompt hides them. */
+        hideEventMarkers: (text) => hideEventMarkersInPromptText(text),
         priorities: (context) => structuredClone(getEntityPriorityMap(context || SillyTavern.getContext())),
         entityStatus: (context) => structuredClone((context || SillyTavern.getContext()).chatMetadata?.[ENTITY_STATUS_KEY] ?? {})
     }
@@ -3890,7 +3899,9 @@ function formatGameTime(minutes) {
  *   source "ai": must be a non-negative integer AND never go backwards.
  *   source "manual": any non-negative integer (player may rewind).
  */
-function applyGameTimeUpdate(context, minutes, source = "ai", messageIndex = -1) {
+function applyGameTimeUpdate(context, minutes, source = "ai", messageIndex = -1, toolGroup = null) {
+    if (source === "ai" && !toolGroup && clockAdvancedByTool()) return { changed: false, reason: null };
+
     if (!context?.chatMetadata) {
         return { changed: false, reason: "no chat metadata" };
     }
@@ -3901,13 +3912,17 @@ function applyGameTimeUpdate(context, minutes, source = "ai", messageIndex = -1)
 
     const current = getGameTime(context);
 
-    /* Player-controlled pause freezes AI updates only (manual edits and
-       semantic tool ops still work — the player is in charge). Repeating
+    /* Player-controlled pause freezes AI updates only. Repeating
        the current value is exactly what the paused prompt asks for — a
        no-op, not an error notice every turn (v3.1 C13). */
     if (source !== "manual" && Boolean(context.chatMetadata[CLOCK_PAUSED_KEY])) {
         if (current && minutes === current.minutes) return { changed: false, reason: null };
         return { changed: false, reason: "the game clock is paused by the player" };
+    }
+
+    if (toolGroup && clockRound?.base < current?.minutes && minutes <= current.minutes) {
+        clockRound.groups.add(toolGroup);
+        return { changed: false, covered: true };
     }
 
     if (source !== "manual" && current && minutes < current.minutes) {
@@ -3921,9 +3936,12 @@ function applyGameTimeUpdate(context, minutes, source = "ai", messageIndex = -1)
         lastSource: source
     };
 
-    /* the player's manual edits are not "this turn's reported time" — the
-       next reply still gets its fallback advance (review R5) */
-    if (source !== "auto" && source !== "manual") clockTouchedThisRound = true;
+    if (source === "manual") {
+        if (clockRound) clockRound.base = minutes;
+    } else {
+        clockRound ??= { base: current?.minutes ?? 0, groups: new Set() };
+        if (toolGroup) clockRound.groups.add(toolGroup);
+    }
 
     stateEventBus.emit("time.changed", {
         event: "time.changed",
@@ -3948,9 +3966,13 @@ function markGameTimeStale(context) {
 
 /* ---- AI-facing prompt block --------------------------------------- */
 
+const CLOCK_SHORT_EXCHANGE_MINUTES = "1-5";
+const CLOCK_LONG_SCENE_MINUTES = "10-30";
+const CLOCK_PACING_RULE = `Count only the time this reply actually covers: a short exchange of talk is ${CLOCK_SHORT_EXCHANGE_MINUTES} minutes, a longer scene or task ${CLOCK_LONG_SCENE_MINUTES}. Use hours only when the story itself travels, sleeps, waits or skips ahead.`;
+
 /* layout: "classic" (one block) | "stable" (v3.3.0: rules only) |
    "live" (v3.3.0: current time, calendar, pause — no tags) */
-function renderGameTimePromptBlock(context, layout = "classic") {
+function renderGameTimePromptBlock(context, layout = "classic", toolCallingActive = context.isToolCallingSupported?.()) {
     const clock = getGameTime(context);
     const minutes = clock?.minutes ?? 0;
     const paused = Boolean(context?.chatMetadata?.[CLOCK_PAUSED_KEY]);
@@ -3960,35 +3982,27 @@ function renderGameTimePromptBlock(context, layout = "classic") {
         ? "The game clock is PAUSED by the player: keep the current time (do not advance it) until the player unpauses."
         : "";
 
+    const pacing = [CLOCK_PACING_RULE];
+    if (toolCallingActive) {
+        pacing.push(`If you already advanced time with the ${CLOCK_TOOL_NAME} tool in this reply, repeat the current value in <TIME>.`);
+    }
     const ruleLines = [
         "At the end of EVERY response, append exactly one <TIME>NNN</TIME> block with the new game time in minutes (a non-negative integer).",
-        "Advance the time based on what happened in the story this turn (travel, rest, actions, conversations).",
-        "Never move the time backwards. Small increments for short scenes, larger ones for travel or long tasks.",
+        ...pacing,
+        "Never move the time backwards.",
         "If this turn advances the story time by nothing at all, repeat the current value."
     ];
-    const valueLines = [
+    const values = [
         `Current game time: ${formatGameTime(minutes)} (${minutes} minutes since the story started).`,
-        calendarLine,
-        pausedLine
-    ].filter(Boolean);
+        calendarLine
+    ];
 
     if (layout === "stable") {
         return ["<GAME_TIME>", "The current game time and calendar are in the <CHARACTER_STATE_LIVE> block.", ...ruleLines, "</GAME_TIME>"].join("\n");
     }
 
-    if (layout === "live") return valueLines.join("\n");
-
-    return [
-        "<GAME_TIME>",
-        `Current game time: ${formatGameTime(minutes)} (${minutes} minutes since the story started).`,
-        calendarLine,
-        "At the end of EVERY response, append exactly one <TIME>NNN</TIME> block with the new game time in minutes (a non-negative integer).",
-        "Advance the time based on what happened in the story this turn (travel, rest, actions, conversations).",
-        "Never move the time backwards. Small increments for short scenes, larger ones for travel or long tasks.",
-        "If this turn advances the story time by nothing at all, repeat the current value.",
-        pausedLine,
-        "</GAME_TIME>"
-    ].filter(Boolean).join("\n");
+    if (layout === "live") return [...values, pausedLine].filter(Boolean).join("\n");
+    return ["<GAME_TIME>", ...values, ...ruleLines, pausedLine, "</GAME_TIME>"].filter(Boolean).join("\n");
 }
 
 /* =========================================================
@@ -4149,10 +4163,8 @@ function setTimePaused(context, paused) {
 }
 
 /* Minutes until the NEXT startHour wake-up (for the sleep operation). */
-function minutesUntilNextDayStart(context) {
+function minutesUntilNextDayStart(context, minutes) {
     const config = getCalendarConfig(context);
-    const clock = getGameTime(context);
-    const minutes = clock?.minutes ?? 0;
     const dayLength = config.dayLengthMinutes;
 
     const sinceStart = ((minutes - config.startHour * 60) % dayLength + dayLength) % dayLength;
@@ -4595,10 +4607,34 @@ function findEffectTarget(state, target) {
    Cleared after the first expiry pass of every turn and on chat change. */
 const freshToolEffectIds = new Set();
 
-/* v3.1: clock written by a non-"auto" source since the last processed
-   assistant turn (native tool, <TIME>, tag, payload) — the fallback advance
-   and the stale marker must not override it (C6). */
-let clockTouchedThisRound = false;
+/* Native calls may arrive AFTER the text of the same reply. Keep its
+   starting time until the next real turn so relative calls don't stack
+   on the absolute time (or fallback) already received. */
+let clockRound = null;
+
+const CLOCK_TOOL_NAME = "state_advance_time";
+const CLOCK_TOOL_GROUPS = Object.freeze({
+    minutes: ["minutes", "skip"],
+    travel: ["travel", "fast_forward"],
+    sleep: ["sleep"]
+});
+const CLOCK_GROUP_LABELS = Object.values(CLOCK_TOOL_GROUPS).map(names => names.join("/")).join(", ");
+const CLOCK_OPERATIONS = [...CLOCK_TOOL_GROUPS.sleep, ...CLOCK_TOOL_GROUPS.travel, ...CLOCK_TOOL_GROUPS.minutes.filter(name => name !== "minutes")];
+
+function clockAdvancedByTool() {
+    return Boolean(clockRound?.groups.size);
+}
+
+function resetClockRound() {
+    clockRound = null;
+}
+
+function resetToolTurn() {
+    resetClockRound();
+    toolRecursionExpected = false;
+    generationStopPending = false;
+    lastReplyThisGeneration = null;
+}
 
 /* `turns: false` = minutes-only pass (re-check after the clock moved inside
    the same message): turn effects are ticked exactly once per message. */
@@ -7415,11 +7451,11 @@ let messageEventCards = [];
 /* v3 B7: everything that only makes sense inside ONE chat (journals, swipe
    snapshots, the APPLIED/NOTICE buffer, queued cards, a tool journal not yet
    bound). Called on APP_READY, CHAT_CHANGED and snapshot restore. */
-function clearTurnScopedMemory() {
+function clearTurnScopedMemory({ resetTools = true } = {}) {
     resetPendingAppliedParts();
     pendingTriggerSystemMessages.length = 0;
     freshToolEffectIds.clear();
-    clockTouchedThisRound = false;
+    if (resetTools) resetToolTurn();
     messageEventCards = [];
     pendingToolJournal = null;
     activeMessageStateJournal = null;
@@ -7429,7 +7465,6 @@ function clearTurnScopedMemory() {
     messageSwipeRefs.clear();
     messagePreHistory.clear();
     sharedEntityClones.clear();
-    lastReplyThisGeneration = null;
     resetTurnHealth();
     lastHealthTurnToken = null;
 }
@@ -7952,7 +7987,13 @@ function handleMessageDeleted(newLength) {
     /* v3.1.2 F5: a reply-less tool round is undone with its message */
     settleToolLeftovers();
     const context = SillyTavern.getContext();
-    if (lastReplyThisGeneration && !(context?.chat || []).includes(lastReplyThisGeneration)) lastReplyThisGeneration = null;
+    if (lastReplyThisGeneration && !(context?.chat || []).includes(lastReplyThisGeneration)) {
+        /* Non-streaming tool-only rounds delete their empty placeholder
+           before invoking tools. Earlier tool messages still count. */
+        const betweenTools = !lastReplyThisGeneration.mes && isToolInvocationMessage(context.chat?.at(-1));
+        if (!betweenTools) resetClockRound();
+        lastReplyThisGeneration = null;
+    }
     if (context?.chatMetadata && Array.isArray(context.chat) && Number(context.chatMetadata[APPLIED_LENGTH_KEY]) > context.chat.length) {
         context.chatMetadata[APPLIED_LENGTH_KEY] = context.chat.length;
     }
@@ -8187,6 +8228,7 @@ function restoreSwipeStateSnapshot(context, snapshot) {
 function handleSwipeNavigation(messageId) {
     /* v3.1.2 F5: a tool round without reply belongs to this message */
     settleToolLeftovers();
+    if (Number(messageId) === SillyTavern.getContext().chat.length - 1) resetToolTurn();
     try {
         handleSwipeNavigationCore(messageId);
     } finally {
@@ -9954,7 +9996,7 @@ function sortKeysDeep(value) {
     return out;
 }
 
-async function processTextToolCalls(context, messageId, text) {
+async function processTextToolCalls(context, messageId, text, { clockOnly = false } = {}) {
     const source = String(text || "");
     /* v3.1 C15: ALL blocks — a second <tool_calls> block used to stay
        visible and never run. */
@@ -9984,6 +10026,8 @@ async function processTextToolCalls(context, messageId, text) {
     let wroteToolAsText = false;
 
     for (const invoke of csInvokes) {
+        const isClock = invoke.name === CLOCK_TOOL_NAME;
+        if (clockOnly && !isClock) continue;
         const key = `${invoke.name}|${canonicalToolParams(invoke.params)}`;
 
         if (nativeKeys.has(key)) {
@@ -9992,10 +10036,14 @@ async function processTextToolCalls(context, messageId, text) {
         }
 
         /* v3.4.0 health: once per message */
-        if (!wroteToolAsText) {
+        if (!clockOnly && !wroteToolAsText) {
             wroteToolAsText = true;
             recordProtocolProblem("text_tool");
         }
+
+        /* The clock ran before TIME and expiry. Leave stripping and the
+           single protocol record to the normal pass, even in mixed blocks. */
+        if (isClock && !clockOnly) continue;
 
         if (CS_TEXT_TOOL_READ_ONLY.has(invoke.name)) {
             notes.push(`${invoke.name}: skipped (read-only)`);
@@ -10015,6 +10063,8 @@ async function processTextToolCalls(context, messageId, text) {
             queueFeedbackNotice(`Your ${invoke.name} call could not be executed: ${error?.message || error}. Call tools through the tool interface.`);
         }
     }
+
+    if (clockOnly) return source;
 
     const ignored = invokes.filter(invoke => !CS_TEXT_TOOL_REGISTRY.has(invoke.name)).map(invoke => invoke.name);
 
@@ -10198,6 +10248,13 @@ function consumeAdvanceTimeTags(context, source, messageId) {
 
     let clockDirty = false;
 
+    let cleaned = text;
+    for (let i = spans.length - 1; i >= 0; i--) {
+        cleaned = cleaned.slice(0, spans[i].start) + cleaned.slice(spans[i].end);
+    }
+    cleaned = cleaned.trim();
+    if (clockAdvancedByTool()) return { text: cleaned, clockDirty };
+
     for (const span of spans) {
         if (span.minutes === null) {
             queueFeedbackNotice("Your <state_advance_time> text tag had no readable minutes value and was discarded — call the state_advance_time TOOL instead.");
@@ -10219,13 +10276,6 @@ function consumeAdvanceTimeTags(context, source, messageId) {
         }
     }
 
-    let cleaned = text;
-
-    for (let i = spans.length - 1; i >= 0; i--) {
-        cleaned = cleaned.slice(0, spans[i].start) + cleaned.slice(spans[i].end);
-    }
-
-    cleaned = cleaned.trim();
     queueFeedbackNotice("state_advance_time is a TOOL, not a text tag — the tag was executed this time; call the tool through the tool interface instead.", "text_tool");
 
     return { text: cleaned, clockDirty };
@@ -10372,10 +10422,8 @@ async function handleMessageReceivedCore(messageId, type) {
     if (type === "command" && generationStopPending) {
         generationStopPending = false;
         freshToolEffectIds.clear();
-        clockTouchedThisRound = false;
     }
 
-    lastReplyThisGeneration = message;
     pendingFreshSwipe = null;
     /* the normal generation's prompt was built long before its reply */
     csNormalGenerationInFlight = false;
@@ -10396,6 +10444,8 @@ async function handleMessageReceivedCore(messageId, type) {
        second MESSAGE_RECEIVED — one model turn. Like a continue, the
        second one neither ticks turn effects nor advances the clock. */
     const isSameTurn = isContinue || followsToolRoundOfSameTurn(context.chat, Number(messageId));
+    if (!isSameTurn && (lastReplyThisGeneration || type === "command")) resetClockRound();
+    lastReplyThisGeneration = message;
     const existingJournal = messageStateJournals.get(String(messageId));
     const journal = isContinue && existingJournal && existingJournal.mesRef === message
         ? existingJournal
@@ -10416,6 +10466,10 @@ async function handleMessageReceivedCore(messageId, type) {
 
         /* ---- GAME CLOCK: <TIME>NNN</TIME> protocol -------------------- */
         let cleanedText = text;
+        if (text.includes(CLOCK_TOOL_NAME) && TEXT_TOOL_BLOCK_REGEX.test(text)) {
+            await processTextToolCalls(context, messageId, text, { clockOnly: true });
+            if (chatSwitched()) return;
+        }
         const timeMatch = cleanedText.match(GAME_TIME_REGEX);
 
         if (timeMatch) {
@@ -10442,7 +10496,7 @@ async function handleMessageReceivedCore(messageId, type) {
         const finishTurn = async () => {
             if (chatSwitched()) return;
 
-            if (wantsClockFallback && !clockTouchedThisRound) {
+            if (wantsClockFallback && !clockRound) {
                 const fallback = Number(getExtensionSettings().clockFallbackMinutes);
                 const current = getGameTime(context);
 
@@ -10733,7 +10787,6 @@ async function handleMessageReceivedCore(messageId, type) {
         await finishTurn();
     } finally {
         activeMessageStateJournal = null;
-        clockTouchedThisRound = false;
     }
 }
 
@@ -10758,6 +10811,9 @@ function resolveStateUpdateCharacter(targetName, speaker = null) {
 
     const sideNpcEntry = findSideNpcByName(SillyTavern.getContext(), name);
     if (sideNpcEntry) return makeSideNpcEntity(sideNpcEntry);
+
+    /* The prompt writes {{user}}, and the model reads the persona's name there. */
+    if (isPersonaName(name)) return makeUserEntity();
 
     /* Scenes come last: an exact scene:<Name> state resolves by name. */
     const sceneEntry = findSceneByName(SillyTavern.getContext(), name);
@@ -11067,6 +11123,75 @@ function renderGroupDirectoryBlock(directoryLines) {
     ].join("\n");
 }
 
+const STATE_UPDATE_LEAD_LINE = "When a persistent state changes, append exactly ONE <STATE_UPDATE> block after the normal response.";
+
+const STAT_KEY_RULE_LINES = Object.freeze([
+    "STAT KEY RULE:",
+    "",
+    "The STATS section for each character is the source of truth for available stat keys.",
+    "Stat keys are dynamic and may differ between characters.",
+    "When updating a stat, use the exact stat key belonging to the target character.",
+    "Never invent a stat key.",
+    "Never rename a stat key.",
+    "Never translate a stat key.",
+    "Never normalize a stat key.",
+    "Preserve capitalization, spaces, underscores, and punctuation exactly.",
+    "Only update a stat whose exact key exists for the target character."
+]);
+
+const STATE_UPDATE_SCHEMA_LINES = Object.freeze([
+    "STATE_UPDATE SCHEMA",
+    "Use this canonical machine-readable format.",
+    'Always include the exact "character" name of the target.',
+    "",
+    "Single target example:",
+    '<STATE_UPDATE>{"character":"Bruno","stats":{"HP":-50,"Cash":1000}}</STATE_UPDATE>',
+    "",
+    "For number stats, these values are DELTAS applied to Mod.",
+    "For boolean, text and choice stats, send the new value.",
+    "BASE EDITS (only for stats marked aiBaseEdit=allowed):",
+    "For those stats the Base IS the current value: a plain key DELTA is applied to Base (not Mod) — damage lowers it, healing/growth raises it, always clamped to the stat's own min/max.",
+    '"STAT_max" / "STAT_min" are DELTAS on the limits — when a growth raises the cap, send the base delta AND the cap delta together (e.g. {"HP": 50, "HP_max": 50}).',
+    '"STAT_base" sets the Base to an exact value (absolute).',
+    "Stats without aiBaseEdit: plain keys are DELTAS on Mod and Base/limits are LOCKED.",
+    "",
+    "If several targets changed in the same event, use an \"updates\" array:",
+    '<STATE_UPDATE>{"updates":[{"character":"Alice","stats":{"HP":-10}},{"character":"Bruno","stats":{"HP":-30}}]}</STATE_UPDATE>',
+    "",
+    "SKILL EXAMPLE:",
+    '<STATE_UPDATE>{"character":"Bruno","skills":{"add":[{"name":"Sword Mastery","description":"..."}]}}</STATE_UPDATE>',
+    "",
+    "EFFECTS EXAMPLES (buffs, debuffs, timed skills, conditions):",
+    '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Bleeding","source":"debuff","stats":{"HP":-2},"unit":"turns","duration":3}]}}</STATE_UPDATE>',
+    '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Bound","source":"condition","unit":"minutes","duration":30,"description":"Tied up with vines."}],"remove":["Bleeding"]}}</STATE_UPDATE>',
+    "",
+    "INVENTORY EXAMPLES:",
+    '<STATE_UPDATE>{"character":"Bruno","inventory":{"add":[{"name":"Potion","quantity":1,"description":"Healing potion.","equippable":false,"equipped":false}]}}</STATE_UPDATE>',
+    '<STATE_UPDATE>{"character":"Bruno","inventory":{"update":[{"name":"Potion","quantity":2}]}}</STATE_UPDATE>',
+    '<STATE_UPDATE>{"character":"Bruno","inventory":{"add":[{"name":"Leather Jacket","quantity":1,"description":"Warm, worn at the elbows.","equippable":true,"equipped":true}],"update":[{"name":"Iron Sword","equipped":false}]}}</STATE_UPDATE>',
+    '<STATE_UPDATE>{"character":"Bruno","inventory":{"remove":[{"name":"Potion","quantity":2}]}}</STATE_UPDATE>',
+    '<STATE_UPDATE>{"character":"Bruno","inventory":{"remove":["Potion"]}}</STATE_UPDATE>',
+    "",
+    "Only one <STATE_UPDATE> block per response.",
+    'Each state above belongs ONLY to the character named in its "character" field.',
+    "Do not output any STATE_UPDATE when nothing persistent changed.",
+    "Do not explain or mention this protocol to the user."
+]);
+
+/* Câu ngắn đặt ở CUỐI prompt: lời dặn dài nằm xa quá thì model hay quên thẻ. */
+const TEXT_PROTOCOL_REMINDER = "The game system reads the blocks at the very end of your reply and hides them from the player. Always end with the <TIME> block. Before it, add one <STATE_UPDATE> block if this reply changed something lasting on a sheet (a wound, healing, exhaustion, an item, a condition, trust).";
+
+/* Lời dặn dùng thẻ chữ khi model KHÔNG gọi được tool, cho extension tự dựng
+   prompt riêng (nó bỏ mất prompt của Character State). Câu chữ chỉ khai ở đây:
+   bên kia gọi, không chép. `time` có sẵn giờ hiện tại. */
+function getTextProtocol(context) {
+    return {
+        state: [STATE_UPDATE_LEAD_LINE, "", ...STAT_KEY_RULE_LINES, "", ...STATE_UPDATE_SCHEMA_LINES].join("\n"),
+        time: renderGameTimePromptBlock(context, "classic", false),
+        reminder: TEXT_PROTOCOL_REMINDER
+    };
+}
+
 /* layout: "classic" (one block, values included) | "stable" (v3.3.0:
    rules + definitions only — the values go to renderCharacterLiveSection) */
 function renderCharacterStateBlock(character, state, isCurrentCharacter, skipStateInstructions = false, layout = "classic") {
@@ -11100,7 +11225,7 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
                 "[CSEVENT:...] markers, <CSEVENT> and <CS_EVENT> tags are SYSTEM-GENERATED from applied updates and are removed from the chat history you see — they are NOT part of your protocol. Never write one yourself.",
                 "A self-written [CSEVENT:...] line or <CSEVENT>/<CS_EVENT> block is discarded unread and does NOT change any state.",
                 "State changes happen ONLY through the state tools (or a <STATE_UPDATE> block when tools are unavailable).",
-                "PREFER the state tools. The fallback <STATE_UPDATE> block payload is ONE raw JSON object between the tags — NO inner tags (<character>…</character>, <stats>…</stats>), and NEVER write tool calls as text tags (<state_advance_time minutes=\"44\"> attribute style is discarded). Advance game time only through the state_advance_time tool.",
+                "PREFER the state tools. The fallback <STATE_UPDATE> block payload is ONE raw JSON object between the tags — NO inner tags (<character>…</character>, <stats>…</stats>), and NEVER write tool calls as text tags (<state_advance_time minutes=\"44\"> attribute style is discarded).",
                 "Each turn, update EVERY entity whose state changed — including {{user}} (\"character\": \"{{user}}\" or \"USER\") — not only the speaker; one call per entity.",
                 "",
                 "STATS ⇄ CUSTOM DATA:",
@@ -11133,17 +11258,7 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
                 'STATE_UPDATE accepts an optional "status" for the target entity: one of active | inactive | dead | left_scene | unknown.',
                 "Status is metadata only — it never creates or deletes anything (a character leaving a scene becomes inactive, it is NOT deleted).",
                 "",
-                "STAT KEY RULE:",
-                "",
-                "The STATS section for each character is the source of truth for available stat keys.",
-                "Stat keys are dynamic and may differ between characters.",
-                "When updating a stat, use the exact stat key belonging to the target character.",
-                "Never invent a stat key.",
-                "Never rename a stat key.",
-                "Never translate a stat key.",
-                "Never normalize a stat key.",
-                "Preserve capitalization, spaces, underscores, and punctuation exactly.",
-                "Only update a stat whose exact key exists for the target character.",
+                ...STAT_KEY_RULE_LINES,
                 "",
                 "Every character has its own independent state.",
                 "Each <GROUP_CHARACTER_STATE> block below belongs ONLY to the character named inside it."
@@ -11156,7 +11271,7 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
                 "",
                 "Persistent state changes may affect ANY character in the group.",
                 "",
-                "When a persistent state changes, append exactly ONE <STATE_UPDATE> block after the normal response.",
+                STATE_UPDATE_LEAD_LINE,
                 "",
                 "EVENT MARKERS ARE SYSTEM-GENERATED:",
                 "[CSEVENT:...] markers, <CSEVENT> and <CS_EVENT> tags are SYSTEM-GENERATED from applied updates and are removed from the chat history you see — they are NOT part of your protocol. Never write one yourself.",
@@ -11173,7 +11288,7 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
                 "}",
                 "</STATE_UPDATE>",
                 "",
-                "The payload between the tags is ONE raw JSON object — NO inner tags (<character>…</character>, <stats>…</stats> are WRONG and discarded), and NEVER write tool calls as text tags (<state_advance_time minutes=\"44\"> attribute style is discarded). Advance game time through the state_advance_time tool when available, or the payload's \"gameTime\" field.",
+                "The payload between the tags is ONE raw JSON object — NO inner tags (<character>…</character>, <stats>…</stats> are WRONG and discarded), and NEVER write tool calls as text tags (<state_advance_time minutes=\"44\"> attribute style is discarded).",
                 'The "character" value must exactly match a character name available in the current group.',
                 "",
                 "The target character does NOT have to be the current speaking character.",
@@ -11214,17 +11329,7 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
                 "",
                 'If several characters changed in the same event, keep exactly ONE <STATE_UPDATE> block and list every target inside its "updates" array (see STATE_UPDATE SCHEMA).',
                 "",
-                "STAT KEY RULE:",
-                "",
-                "The STATS section for each character is the source of truth for available stat keys.",
-                "Stat keys are dynamic and may differ between characters.",
-                "When updating a stat, use the exact stat key belonging to the target character.",
-                "Never invent a stat key.",
-                "Never rename a stat key.",
-                "Never translate a stat key.",
-                "Never normalize a stat key.",
-                "Preserve capitalization, spaces, underscores, and punctuation exactly.",
-                "Only update a stat whose exact key exists for the target character.",
+                ...STAT_KEY_RULE_LINES,
                 "",
                 "Every character has its own independent state.",
                 "Each <GROUP_CHARACTER_STATE> block below belongs ONLY to the character named inside it."
@@ -11262,42 +11367,7 @@ function renderCharacterStateBlock(character, state, isCurrentCharacter, skipSta
     if (isCurrentCharacter && !skipStateInstructions) {
         lines.push(
             "",
-            "STATE_UPDATE SCHEMA",
-            "Use this canonical machine-readable format.",
-            'Always include the exact "character" name of the target.',
-            "",
-            "Single target example:",
-            '<STATE_UPDATE>{"character":"Bruno","stats":{"HP":-50,"Cash":1000}}</STATE_UPDATE>',
-            "",
-            "For number stats, these values are DELTAS applied to Mod.",
-            "For boolean, text and choice stats, send the new value.",
-            "BASE EDITS (only for stats marked aiBaseEdit=allowed):",
-            "For those stats the Base IS the current value: a plain key DELTA is applied to Base (not Mod) — damage lowers it, healing/growth raises it, always clamped to the stat's own min/max.",
-            '"STAT_max" / "STAT_min" are DELTAS on the limits — when a growth raises the cap, send the base delta AND the cap delta together (e.g. {"HP": 50, "HP_max": 50}).',
-            '"STAT_base" sets the Base to an exact value (absolute).',
-            "Stats without aiBaseEdit: plain keys are DELTAS on Mod and Base/limits are LOCKED.",
-            "",
-            "If several targets changed in the same event, use an \"updates\" array:",
-            '<STATE_UPDATE>{"updates":[{"character":"Alice","stats":{"HP":-10}},{"character":"Bruno","stats":{"HP":-30}}]}</STATE_UPDATE>',
-            "",
-            "SKILL EXAMPLE:",
-            '<STATE_UPDATE>{"character":"Bruno","skills":{"add":[{"name":"Sword Mastery","description":"..."}]}}</STATE_UPDATE>',
-            "",
-            "EFFECTS EXAMPLES (buffs, debuffs, timed skills, conditions):",
-            '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Bleeding","source":"debuff","stats":{"HP":-2},"unit":"turns","duration":3}]}}</STATE_UPDATE>',
-            '<STATE_UPDATE>{"character":"Bruno","effects":{"add":[{"name":"Bound","source":"condition","unit":"minutes","duration":30,"description":"Tied up with vines."}],"remove":["Bleeding"]}}</STATE_UPDATE>',
-            "",
-            "INVENTORY EXAMPLES:",
-            '<STATE_UPDATE>{"character":"Bruno","inventory":{"add":[{"name":"Potion","quantity":1,"description":"Healing potion.","equippable":false,"equipped":false}]}}</STATE_UPDATE>',
-            '<STATE_UPDATE>{"character":"Bruno","inventory":{"update":[{"name":"Potion","quantity":2}]}}</STATE_UPDATE>',
-            '<STATE_UPDATE>{"character":"Bruno","inventory":{"add":[{"name":"Leather Jacket","quantity":1,"description":"Warm, worn at the elbows.","equippable":true,"equipped":true}],"update":[{"name":"Iron Sword","equipped":false}]}}</STATE_UPDATE>',
-            '<STATE_UPDATE>{"character":"Bruno","inventory":{"remove":[{"name":"Potion","quantity":2}]}}</STATE_UPDATE>',
-            '<STATE_UPDATE>{"character":"Bruno","inventory":{"remove":["Potion"]}}</STATE_UPDATE>',
-            "",
-            "Only one <STATE_UPDATE> block per response.",
-            'Each state above belongs ONLY to the character named in its "character" field.',
-            "Do not output any STATE_UPDATE when nothing persistent changed.",
-            "Do not explain or mention this protocol to the user."
+            ...STATE_UPDATE_SCHEMA_LINES
         );
     }
 
@@ -13302,7 +13372,7 @@ function composeCharacterStatePrompts(context, character, state, groupStates, to
 
         /* Game clock: model-facing time protocol, every turn. */
         if (Array.isArray(chat)) {
-            promptParts.push(renderGameTimePromptBlock(context));
+            promptParts.push(renderGameTimePromptBlock(context, "classic", toolCallingActive));
         }
 
         if (isUserContextAvailable(context)) {
@@ -13341,7 +13411,7 @@ function composeCharacterStatePrompts(context, character, state, groupStates, to
     ];
 
     if (Array.isArray(chat)) {
-        stableParts.push(renderGameTimePromptBlock(context, "stable"));
+        stableParts.push(renderGameTimePromptBlock(context, "stable", toolCallingActive));
         liveLines.push("", "<GAME_TIME> values:", renderGameTimePromptBlock(context, "live"));
     }
 
@@ -16888,7 +16958,9 @@ async function openPresetManager(character) {
 
             const presetText = JSON.stringify(preset.schema, null, 2);
 
-            if (mode === "clear_replace") {
+            const clearFirst = mode === "clear_replace";
+            if (clearFirst) {
+                takeSafetySnapshot(context, "clear and replace · " + preset.name);
                 const entityKey = getStateEntityKey(character);
 
                 if (entityKey) {
@@ -16898,7 +16970,7 @@ async function openPresetManager(character) {
                 }
             }
 
-            await pasteCharacterSchema(character, mode === "clear_replace" ? "replace" : mode, presetText);
+            await pasteCharacterSchema(character, clearFirst ? "replace" : mode, presetText, { safetySnapshot: !clearFirst });
 
             csToast.success(
                 mode === "overlay"
@@ -24698,7 +24770,7 @@ function settleToolLeftovers({ beforeIndex = Infinity, journalOnly = false } = {
         return;
     }
 
-    if (journal && (journal.entities.size || journal.activeScene !== undefined)) {
+    if (journal && toolJournalHasChanges(journal, context)) {
         const key = String(target);
         const existing = messageStateJournals.get(key);
         if (existing && existing.mesRef === chat[target]) {
@@ -24724,15 +24796,21 @@ function settleToolLeftovers({ beforeIndex = Infinity, journalOnly = false } = {
     persistLastTurnJournal(context);
 }
 
+/* A clock-only invocation has no entity patch but still needs rollback. */
+function toolJournalHasChanges(journal, context) {
+    return journal.entities.size > 0 || journal.activeScene !== undefined ||
+        (clockAdvancedByTool() && journal.gameTime?.minutes !== getGameTime(context)?.minutes);
+}
+
 function bindPendingToolJournal() {
     if (!pendingToolJournal) return;
 
     const journal = pendingToolJournal;
     pendingToolJournal = null;
 
-    if (!journal.entities.size && journal.activeScene === undefined) return;
-
     const context = SillyTavern.getContext();
+    if (!toolJournalHasChanges(journal, context)) return;
+
     const chat = Array.isArray(context?.chat) ? context.chat : [];
     if (!chat.length) return;
 
@@ -25296,16 +25374,16 @@ function registerCharacterStateTool() {
 
         /* ---- state_advance_time: relative, forward-only, semantic ops ---- */
         registerCsTool(context, {
-            name: "state_advance_time",
+            name: CLOCK_TOOL_NAME,
             displayName: "Advance Game Time",
             description:
                 "Advance the game clock. Provide EITHER minutes (positive integer) OR operation: \"sleep\" (advance to the next configured wake-up hour), \"travel\"/\"fast_forward\" (hours: positive number), \"skip\" (minutes alias). " +
-                "The clock never moves backwards and is never invented. While the player pauses the clock, time stays frozen.",
+                `Call at most once per reply per group (${CLOCK_GROUP_LABELS}). Use small minute counts for ordinary scenes. The clock never moves backwards and is never invented. While the player pauses the clock, time stays frozen.`,
             parameters: {
                 type: "object",
                 properties: {
                     minutes: { type: "number", description: "Positive integer minutes to advance." },
-                    operation: { type: "string", enum: ["sleep", "travel", "fast_forward", "skip"], description: "Semantic operation (alternative to minutes)." },
+                    operation: { type: "string", enum: CLOCK_OPERATIONS, description: "Semantic operation (alternative to minutes)." },
                     hours: { type: "number", description: "Positive number of hours (for travel/fast_forward)." }
                 },
                 required: []
@@ -25322,43 +25400,38 @@ function registerCharacterStateTool() {
                 const ctx = SillyTavern.getContext();
                 const operation = String(params?.operation ?? "").trim().toLowerCase();
 
-                let targetMinutes = 0;
-                let description = "";
+                const group = Object.keys(CLOCK_TOOL_GROUPS).find(key => CLOCK_TOOL_GROUPS[key].includes(operation)) ?? "minutes";
+                const current = getGameTime(ctx)?.minutes ?? 0;
 
-                if (operation === "sleep") {
-                    const jump = minutesUntilNextDayStart(ctx);
-                    targetMinutes = (getGameTime(ctx)?.minutes ?? 0) + jump;
-                    description = `sleep until the next morning (+${jump} minutes)`;
-                } else if (operation === "travel" || operation === "fast_forward") {
+                const base = clockAdvancedByTool() ? current : clockRound?.base ?? current;
+                let delta;
+                let description;
+
+                if (group === "sleep") {
+                    delta = minutesUntilNextDayStart(ctx, base);
+                    description = `sleep until the next morning (+${delta} minutes)`;
+                } else if (group === "travel") {
                     const hours = Number(params?.hours);
-
                     if (!Number.isFinite(hours) || hours <= 0) {
                         return "ERROR INVALID_TIME: hours must be a positive number for travel/fast_forward.";
                     }
-
-                    targetMinutes = (getGameTime(ctx)?.minutes ?? 0) + Math.round(hours * 60);
+                    delta = Math.round(hours * 60);
                     description = `travel/fast_forward (+${Math.round(hours)}h)`;
-                } else if (operation === "skip") {
-                    const minutes = Number(params?.minutes);
-
-                    if (!Number.isInteger(minutes) || minutes <= 0) {
-                        return "ERROR INVALID_TIME: minutes must be a positive integer (forward only).";
-                    }
-
-                    targetMinutes = (getGameTime(ctx)?.minutes ?? 0) + minutes;
-                    description = `skip (+${minutes} minutes)`;
                 } else {
-                    const minutes = Number(params?.minutes);
-
-                    if (!Number.isInteger(minutes) || minutes <= 0) {
-                        return "ERROR INVALID_TIME: minutes must be a positive integer (forward only), or provide an operation (sleep|travel|fast_forward|skip).";
+                    delta = Number(params?.minutes);
+                    if (!Number.isInteger(delta) || delta <= 0) {
+                        return `ERROR INVALID_TIME: minutes must be a positive integer (forward only), or provide an operation (${CLOCK_OPERATIONS.join("|")}).`;
                     }
-
-                    targetMinutes = (getGameTime(ctx)?.minutes ?? 0) + minutes;
-                    description = `+${minutes} minutes`;
+                    description = `+${delta} minutes`;
                 }
 
-                const applied = applyGameTimeUpdate(ctx, targetMinutes, "ai");
+                if (clockRound?.groups.has(group)) {
+                    return `ERROR ALREADY_ADVANCED: game time was already advanced this reply (now ${current} minutes). Do not advance it again; continue the story.`;
+                }
+                const applied = applyGameTimeUpdate(ctx, base + delta, "ai", -1, group);
+                if (applied.covered) {
+                    return `OK: game time already covered by this reply (now ${current} minutes).`;
+                }
 
                 if (!applied.changed) {
                     return `ERROR INVALID_TIME: ${applied.reason}.`;
@@ -25688,15 +25761,15 @@ if (event_types?.GENERATION_STARTED) {
         if (generationStopPending) {
             generationStopPending = false;
             freshToolEffectIds.clear();
-            clockTouchedThisRound = false;
         }
 
         /* F5: the start of a tool round's follow-up is not a new turn */
-        if (toolRecursionExpected) {
-            toolRecursionExpected = false;
-            return;
-        }
+        const followUp = toolRecursionExpected && type !== "swipe" && type !== "regenerate";
+        toolRecursionExpected = false;
+        if (followUp) return;
+        /* settling still needs to know what the tools did to the clock */
         settleToolLeftovers();
+        resetClockRound();
         /* v3.4.0: a new turn starts with a clean health record */
         resetTurnHealth();
     });
@@ -25719,7 +25792,7 @@ if (event_types?.GENERATION_STOPPED) {
             if (!generationStopPending) return;
             generationStopPending = false;
             freshToolEffectIds.clear();
-            clockTouchedThisRound = false;
+            resetClockRound();
         }, 3000);
     });
 }
@@ -25732,7 +25805,7 @@ if (event_types?.MESSAGE_SENT) {
         pendingFreshSwipe = null;
         settleToolLeftovers();
         freshToolEffectIds.clear();
-        clockTouchedThisRound = false;
+        resetToolTurn();
         /* the next prompt must see quick edits made just before sending */
         void flushQuickEditBursts();
     });
@@ -25766,6 +25839,8 @@ eventSource.on(event_types.APP_READY, () => setTimeout(async () => {
     refreshCsHud();
 }, 1000));
 
+/* A tool can run before the delayed chat hydration finishes. */
+eventSource.on(event_types.CHAT_CHANGED, resetToolTurn);
 eventSource.on(event_types.CHAT_CHANGED, () => setTimeout(async () => {
     /* v3.6.0: a reconcile request filled in another chat is not this one's */
     cancelPendingReconcile();
@@ -25773,7 +25848,7 @@ eventSource.on(event_types.CHAT_CHANGED, () => setTimeout(async () => {
     clearCurrentCharacter();
     clearCharacterStatePromptInjection();
     setSelectedSheetCharacter(null);
-    clearTurnScopedMemory();
+    clearTurnScopedMemory({ resetTools: false });
     restorePersistedTurnJournal();
     void checkBranchStateOnLoad();
     loadedCharactersCache.clear();

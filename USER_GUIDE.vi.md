@@ -139,7 +139,10 @@ Effect là modifier tạm thời, **tách hẳn** khỏi base/mod:
 ## 8. Đồng hồ game
 
 - Đồng hồ đếm **phút trong truyện** từ đầu câu chuyện, theo từng chat. Badge hiện dạng lịch, vd **Ngày 3 · 22:07** (có icon ⏸ khi tạm dừng).
-- AI kéo thời gian mỗi lượt. Lùi giờ bị từ chối. Quên gửi giờ thì đồng hồ đứng yên (đánh dấu *stale*) — không bao giờ tự đoán giờ.
+- AI kéo thời gian mỗi câu trả lời. AI được dặn chỉ tính phần thời gian câu đó kể: vài câu trò chuyện khoảng **1–5 phút**, một cảnh dài **10–30 phút**, và chỉ tính bằng giờ khi truyện đi xa, ngủ, chờ hoặc tua nhanh.
+- Mỗi câu trả lời chỉ tính **một lần**: AI vừa dùng tool đồng hồ vừa ghi giờ thì chỉ tính tool. Đi xa rồi ngủ trong cùng một câu vẫn cộng cả hai.
+- Lùi giờ bị từ chối. AI quên ghi giờ thì đồng hồ đứng yên (đánh dấu *stale*), trừ khi bạn đặt mức tự cộng trong Settings.
+- Vẫn thấy nhanh hoặc chậm quá? Bấm badge để chỉnh lại giờ, hoặc tạm dừng đồng hồ.
 - Bấm badge để mở hộp chỉnh đồng hồ: ô ngày / giờ / phút, **+10 phút · +1 giờ · +8 giờ (ngủ) · Sáng hôm sau**, dòng xem trước, **Tạm dừng** (AI không đổi được giờ) và **Lịch** (độ dài ngày, giờ bắt đầu ngày, số ngày mỗi mùa, tên các mùa).
 - Swipe hoặc xoá tin nhắn sẽ khôi phục đồng hồ cho khớp.
 
@@ -151,7 +154,9 @@ Bạn không cần nhớ chi tiết để chơi — nhưng biết giúp bạn d�
 - AI trả lời truyện bình thường, rồi báo thay đổi qua cấu trúc có kiểm tra (hoặc tool call nếu model hỗ trợ — tự nhận diện).
 - Extension kiểm tra tất cả: key lạ bị từ chối (kèm gợi ý key gần đúng), giá trị bị clamp theo limit, quyền được kiểm tra, và mọi reject thành "notice" ngắn AI đọc ở turn sau để tự sửa.
 - AI còn có thể: tra lịch sử thay đổi, tạo side NPC/scene/user sheet (chỉ khi bạn yêu cầu), kéo thời gian kiểu semantic, đăng ký quan hệ.
-- Model hỗ trợ native tool calling thì có tool riêng; không thì viết text block — 2 đường ngang quyền, và tool call viết dạng text trong tin nhắn cũng được thực thi (có dedupe).
+- Model hỗ trợ native tool calling thì có tool riêng; không thì viết text block. Hai đường làm được như nhau, và tool call viết dạng text trong tin nhắn cũng được thực thi (có dedupe). Dùng đường nào thì model cũng có thể quên báo thay đổi; nhiều hay ít tuỳ model và việc nó có được suy nghĩ hay không ([kết quả thử](https://github.com/khangdh0202/SillyTavern-Storyline/blob/main/MODELS.vi.md)).
+- Trong chat [Storyline](https://github.com/khangdh0202/SillyTavern-Storyline), cả hai đường đều chạy như vậy.
+- Update ghi tên persona của bạn sẽ vào sheet {{user}}, trừ khi có nhân vật hoặc side NPC trùng tên.
 - Có các cơ chế cứu lỗi model thường gặp: update bị cắt do hết token vẫn được salvage áp một phần; block nhại marker hệ thống bị loại bỏ (không áp) kèm bài học.
 
 **Nhiều nhân vật cùng lúc**: một update có thể target nhiều nhân vật — tiện cho cảnh group.

@@ -4,6 +4,14 @@
 
 All notable changes to this project. Versions match `manifest.json`.
 
+## [3.7.3] — 2026-12-30
+
+- **The clock runs at a believable pace.** The AI is told to count only what its reply covers: about 1–5 minutes for a short exchange, 10–30 for a longer scene, hours only for travel, sleep, waiting or a skip.
+- **A reply counts its time once.** When the AI both used the time tool and wrote a time, both were added.
+- **Updates in text blocks also work in Storyline chats**, for when function calling is off. Needs Storyline 0.5.3 or newer.
+- **An update aimed at your persona's name reaches your sheet.** Without function calling, the AI often wrote the name instead of {{user}} and the change was refused.
+- **"Replace everything" can be undone.** Its safety snapshot was taken after the sheet had been cleared, so restoring it brought back an empty sheet.
+
 ## [3.7.2] — 2026-12-27
 
 - **The AI sheet designer keeps its custom data.** When the AI drafted a sheet, only the stats were written and the custom part was silently dropped.

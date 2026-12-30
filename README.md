@@ -20,7 +20,7 @@ You play the story. The extension keeps the ledger.
 
 ## What's new
 
-**v3.7.2** — two fixes: a sheet drafted by the AI keeps its custom data, and a custom data update no longer stops halfway.
+**v3.7.3** — the clock runs at a believable pace and counts each reply once, updates work in Storyline chats without function calling, and "Replace everything" can be undone.
 
 **v3.7.0** — Character State in the Extensions panel, and a warning when no API is connected.
 
@@ -116,6 +116,7 @@ Works on its own, and also plugs into these companion extensions by the same aut
 
 📖 **[USER_GUIDE.md](USER_GUIDE.md)** — the full manual: every feature, every setting, step by step.
 🇻🇳 **[USER_GUIDE.vi.md](USER_GUIDE.vi.md)** — tài liệu đầy đủ bằng tiếng Việt.
+🧪 **[Tested AI models](https://github.com/khangdh0202/SillyTavern-Storyline/blob/main/MODELS.md)** — recommended settings and results (shared by the whole suite).
 
 ## 🐞 Bug reports & help
 

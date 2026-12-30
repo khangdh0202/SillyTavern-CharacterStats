@@ -4,6 +4,14 @@
 
 Những thay đổi đáng chú ý. Số phiên bản khớp với `manifest.json`.
 
+## [3.7.3] — 2026-12-30
+
+- **Đồng hồ chạy đúng nhịp hơn.** AI được dặn chỉ tính phần thời gian mà câu trả lời kể: khoảng 1–5 phút cho một đoạn trao đổi ngắn, 10–30 phút cho cảnh dài hơn, chỉ tính bằng giờ khi đi đường, ngủ, chờ hoặc tua truyện.
+- **Mỗi câu trả lời chỉ tính giờ một lần.** Trước đây AI vừa dùng tool thời gian vừa viết giờ thì cả hai bị cộng dồn.
+- **Cập nhật bằng thẻ chữ chạy được cả trong chat Storyline**, dành cho lúc tắt function calling. Cần Storyline 0.5.3 trở lên.
+- **Update ghi tên persona của bạn giờ vào đúng sheet của bạn.** Khi không có function calling, AI hay viết tên thay cho {{user}} và thay đổi bị từ chối.
+- **"Thay toàn bộ" giờ hoàn tác được.** Trước đây snapshot an toàn được chụp sau khi sheet đã bị xoá, nên khôi phục lại chỉ ra sheet trống.
+
 ## [3.7.2] — 2026-12-27
 
 - **AI thiết kế sheet không còn làm mất dữ liệu custom.** Trước đây khi AI soạn một sheet, chỉ có chỉ số được ghi, phần custom bị bỏ đi mà không báo.
